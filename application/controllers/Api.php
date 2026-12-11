@@ -50,9 +50,12 @@ class Api extends CI_Controller
     // Service account filename or relative path.
     // Dynamic resolution in get_fcm_service_account_path() works across local XAMPP and live production servers.
     const FCM_SERVICE_ACCOUNT_PATH = 'firebase-service-account.json';
+    const NOTIFICATIONS_ENABLED    = true; // Push notifications enabled (new-account registration broadcast remains disabled)
     const MAX_UPLOAD_BYTES         = 2097152; // 2MB
+    const MAX_POST_UPLOAD_BYTES    = 5242880; // 5MB
     const UPLOAD_PROFILE_DIR       = 'uploads/profile/';
     const UPLOAD_CHAT_DIR          = 'uploads/chat/';
+    const UPLOAD_POSTS_DIR         = 'uploads/posts/';
 
     /**
      * Constructor
@@ -114,6 +117,7 @@ class Api extends CI_Controller
     public function register()
     {
         $name        = $this->get_input('name');
+        $username    = $this->normalize_username($this->get_input('username'));
         $email       = $this->get_input('email');
         $mobile      = $this->get_input('mobile');
         $password    = $this->get_input('password');
@@ -122,6 +126,19 @@ class Api extends CI_Controller
 
         if (empty($name)) {
             $this->response(false, 'Name is required', null, 422);
+        }
+
+        if (empty($username)) {
+            $this->response(false, 'Username is required', null, 422);
+        }
+
+        if (!$this->validate_username($username)) {
+            $this->response(false, 'Username must be 3-30 characters and contain only lowercase letters, numbers, dots, or underscores', null, 422);
+        }
+
+        $username_count = $this->db->where('username', $username)->count_all_results('users');
+        if ($username_count > 0) {
+            $this->response(false, 'Username is already taken', null, 422);
         }
 
         if (empty($email) && empty($mobile)) {
@@ -155,6 +172,7 @@ class Api extends CI_Controller
         $now = date('Y-m-d H:i:s');
         $user_data = [
             'name'          => $name,
+            'username'      => $username,
             'email'         => !empty($email) ? strtolower($email) : null,
             'mobile'        => !empty($mobile) ? $mobile : null,
             'password_hash' => password_hash($password, PASSWORD_BCRYPT),
@@ -187,12 +205,7 @@ class Api extends CI_Controller
             ]);
         }
 
-        // Notify other active devices that a new user joined
-        $this->broadcast_fcm_notification($user_id, 'New Contact', "{$name} joined", [
-            'type'      => 'new_user',
-            'user_id'   => (string)$user_id,
-            'user_name' => $name
-        ]);
+        // Note: New-user broadcast notification intentionally disabled so existing users are not notified on sign-up.
 
         $this->response(true, 'User registered successfully', [
             'user'                 => $this->format_user($user),
@@ -203,7 +216,7 @@ class Api extends CI_Controller
 
     /**
      * POST api/login
-     * Login via email or mobile and issue a JWT token.
+     * Login via username, email, or mobile and issue a JWT token.
      */
     public function login()
     {
@@ -216,16 +229,29 @@ class Api extends CI_Controller
             $this->response(false, 'Login identifier and password are required', null, 422);
         }
 
-        // Auto-detect login identifier: check email or mobile
+        $normalized_username = $this->normalize_username($login);
+
+        // Auto-detect login identifier: check username, email, or mobile
         $user = $this->db->group_start()
             ->where('email', strtolower($login))
             ->or_where('mobile', $login)
+            ->or_where('username', $normalized_username)
             ->group_end()
             ->get('users')
             ->row_array();
 
         if (!$user || !password_verify($password, $user['password_hash'])) {
             $this->response(false, 'Invalid login credentials', null, 401);
+        }
+
+        // Admin accounts (role = 1) must sign in via the web Admin Panel only
+        if ((int)($user['role'] ?? 0) === 1) {
+            $this->response(false, 'Admin accounts cannot log in to the mobile chat app.', null, 403);
+        }
+
+        // Blocked users must not be able to log in
+        if ((int)($user['is_blocked'] ?? 0) === 1) {
+            $this->response(false, 'Your account has been blocked by an administrator.', ['blocked' => true], 403);
         }
 
         $now = date('Y-m-d H:i:s');
@@ -344,15 +370,17 @@ class Api extends CI_Controller
             $this->response(false, 'New password must be at least 6 characters long', null, 422);
         }
 
+        $normalized_username = $this->normalize_username($login);
         $user = $this->db->group_start()
             ->where('email', strtolower($login))
             ->or_where('mobile', $login)
+            ->or_where('username', $normalized_username)
             ->group_end()
             ->get('users')
             ->row_array();
 
         if (!$user) {
-            $this->response(false, 'No user found with the provided email or mobile number', null, 404);
+            $this->response(false, 'No user found with the provided username, email, or mobile number', null, 404);
         }
 
         $this->db->where('id', $user['id'])->update('users', [
@@ -390,6 +418,7 @@ class Api extends CI_Controller
         $user = $this->authenticate();
 
         $name         = $this->get_input('name');
+        $username     = $this->get_input('username');
         $about        = $this->get_input('about');
         $email        = $this->get_input('email');
         $mobile       = $this->get_input('mobile');
@@ -403,6 +432,22 @@ class Api extends CI_Controller
                 $this->response(false, 'Name cannot be empty', null, 422);
             }
             $updates['name'] = $name;
+        }
+
+        if ($username !== null) {
+            $clean_username = $this->normalize_username($username);
+            if ($clean_username !== strtolower((string)($user['username'] ?? ''))) {
+                if (empty($clean_username) || !$this->validate_username($clean_username)) {
+                    $this->response(false, 'Username must be 3-30 characters and contain only lowercase letters, numbers, dots, or underscores', null, 422);
+                }
+                $exists = $this->db->where('username', $clean_username)
+                    ->where('id !=', $user['id'])
+                    ->count_all_results('users');
+                if ($exists > 0) {
+                    $this->response(false, 'Username is already taken by another account', null, 422);
+                }
+                $updates['username'] = $clean_username;
+            }
         }
 
         if ($about !== null) {
@@ -575,25 +620,561 @@ class Api extends CI_Controller
 
     /**
      * GET api/users
-     * Returns all other users with active status.
+     * Returns all other users with active status, username, and connection status.
+     * Supports optional ?q= search query matching username, name, email, or mobile.
      */
     public function users()
     {
         $current_user = $this->authenticate();
+        $my_id = (int)$current_user['id'];
+        $q = trim((string)$this->get_input('q', ''));
+        $clean_q = ltrim($q, '@');
 
-        $users = $this->db->select('id, name, profile_image, about, last_seen, is_online')
-            ->where('id !=', $current_user['id'])
-            ->order_by('name', 'ASC')
+        $this->db->select('id, name, username, profile_image, about, last_seen, is_online')
+            ->where('id !=', $my_id)
+            ->where('role', 0);
+
+        if ($clean_q !== '') {
+            $this->db->group_start()
+                ->like('username', $clean_q)
+                ->or_like('name', $clean_q)
+                ->or_like('email', $clean_q)
+                ->or_like('mobile', $clean_q)
+                ->group_end();
+        }
+
+        $users = $this->db->order_by('name', 'ASC')
             ->get('users')
             ->result_array();
 
+        // Preload all friend_requests involving current user for O(1) lookup
+        $reqs = $this->db->group_start()
+            ->where('sender_id', $my_id)
+            ->or_where('receiver_id', $my_id)
+            ->group_end()
+            ->get('friend_requests')
+            ->result_array();
+
+        $conn_map = [];
+        foreach ($reqs as $r) {
+            $other_id = ((int)$r['sender_id'] === $my_id) ? (int)$r['receiver_id'] : (int)$r['sender_id'];
+            $status = $r['status'];
+            if ($status === 'pending') {
+                $status = ((int)$r['sender_id'] === $my_id) ? 'pending_sent' : 'pending_received';
+            } elseif ($status === 'rejected') {
+                $status = 'none';
+            }
+            $conn_map[$other_id] = [
+                'status'     => $status,
+                'request_id' => (int)$r['id']
+            ];
+        }
+
         $formatted = [];
         foreach ($users as $u) {
-            $formatted[] = $this->format_user($u);
+            $item = $this->format_user($u);
+            $conn = $conn_map[(int)$u['id']] ?? ['status' => 'none', 'request_id' => null];
+            $item['connection_status'] = $conn['status'];
+            $item['request_id']        = $conn['request_id'];
+            $formatted[] = $item;
         }
 
         $this->response(true, 'Users retrieved successfully', [
             'users' => $formatted
+        ], 200);
+    }
+
+    /**
+     * GET api/user_profile
+     * Returns public Instagram-style profile + posts + connection status for any user.
+     * Parameters: user_id (or username)
+     */
+    public function user_profile()
+    {
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+        $user_id      = (int)$this->get_input('user_id', 0);
+        $username     = $this->normalize_username($this->get_input('username', ''));
+
+        if ($user_id <= 0 && empty($username)) {
+            $user_id = $my_id;
+        }
+
+        $this->db->select('id, name, username, profile_image, about, last_seen, is_online, created_at')
+            ->where('role', 0);
+        if ($user_id > 0) {
+            $this->db->where('id', $user_id);
+        } else {
+            $this->db->where('username', $username);
+        }
+        $target = $this->db->get('users')->row_array();
+
+        if (!$target) {
+            $this->response(false, 'User not found', null, 404);
+        }
+
+        $target_id = (int)$target['id'];
+        $conn = ($target_id === $my_id)
+            ? ['status' => 'self', 'request_id' => null]
+            : $this->get_connection_info($my_id, $target_id);
+
+        // Fetch posts for this user
+        $posts = $this->db->where('user_id', $target_id)
+            ->order_by('id', 'DESC')
+            ->get('user_posts')
+            ->result_array();
+
+        $formatted_posts = [];
+        foreach ($posts as $p) {
+            $formatted_posts[] = [
+                'id'         => (int)$p['id'],
+                'user_id'    => (int)$p['user_id'],
+                'image_url'  => $this->get_full_url($p['image_url']),
+                'caption'    => $p['caption'] ?? '',
+                'created_at' => $p['created_at']
+            ];
+        }
+
+        $friends_count = (int)$this->db->where('status', 'accepted')
+            ->group_start()
+            ->where('sender_id', $target_id)
+            ->or_where('receiver_id', $target_id)
+            ->group_end()
+            ->count_all_results('friend_requests');
+
+        $profile = $this->format_user($target);
+        $profile['connection_status'] = $conn['status'];
+        $profile['request_id']        = $conn['request_id'];
+        $profile['posts_count']       = count($formatted_posts);
+        $profile['friends_count']     = $friends_count;
+
+        $this->response(true, 'User profile retrieved successfully', [
+            'user'              => $profile,
+            'connection_status' => $conn['status'],
+            'request_id'        => $conn['request_id'],
+            'posts_count'       => count($formatted_posts),
+            'friends_count'     => $friends_count,
+            'posts'             => $formatted_posts
+        ], 200);
+    }
+
+    /**
+     * POST api/send_request
+     * Sends an Instagram-style chat/connection request to another user.
+     */
+    public function send_request()
+    {
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+        $receiver_id  = (int)$this->get_input('receiver_id');
+
+        if ($receiver_id <= 0) {
+            $this->response(false, 'receiver_id is required', null, 422);
+        }
+        if ($receiver_id === $my_id) {
+            $this->response(false, 'You cannot send a request to yourself', null, 400);
+        }
+
+        $receiver = $this->db->select('id, name, username')->where('id', $receiver_id)->get('users')->row_array();
+        if (!$receiver) {
+            $this->response(false, 'User not found', null, 404);
+        }
+
+        $existing = $this->db->group_start()
+            ->group_start()->where('sender_id', $my_id)->where('receiver_id', $receiver_id)->group_end()
+            ->or_group_start()->where('sender_id', $receiver_id)->where('receiver_id', $my_id)->group_end()
+            ->group_end()
+            ->get('friend_requests')
+            ->row_array();
+
+        $now = date('Y-m-d H:i:s');
+
+        if ($existing) {
+            if ($existing['status'] === 'accepted') {
+                $this->response(true, 'You are already connected with this user', [
+                    'request_id'        => (int)$existing['id'],
+                    'connection_status' => 'accepted'
+                ], 200);
+            }
+            if ($existing['status'] === 'pending') {
+                if ((int)$existing['sender_id'] === $my_id) {
+                    $this->response(true, 'Connection request already sent', [
+                        'request_id'        => (int)$existing['id'],
+                        'connection_status' => 'pending_sent'
+                    ], 200);
+                } else {
+                    // Other user already sent a request to me -> auto-accept!
+                    $this->db->where('id', $existing['id'])->update('friend_requests', [
+                        'status'     => 'accepted',
+                        'updated_at' => $now
+                    ]);
+                    $this->response(true, 'Connection request accepted! You can now message and call each other.', [
+                        'request_id'        => (int)$existing['id'],
+                        'connection_status' => 'accepted'
+                    ], 200);
+                }
+            }
+            // Previously rejected -> reset to pending from current user
+            $this->db->where('id', $existing['id'])->update('friend_requests', [
+                'sender_id'   => $my_id,
+                'receiver_id' => $receiver_id,
+                'status'      => 'pending',
+                'updated_at'  => $now
+            ]);
+            $req_id = (int)$existing['id'];
+        } else {
+            $this->db->insert('friend_requests', [
+                'sender_id'   => $my_id,
+                'receiver_id' => $receiver_id,
+                'status'      => 'pending',
+                'created_at'  => $now,
+                'updated_at'  => $now
+            ]);
+            $req_id = (int)$this->db->insert_id();
+        }
+
+        $this->send_fcm_notification($receiver_id, 'Connection Request', "{$current_user['name']} sent you a request", [
+            'type'        => 'friend_request',
+            'sender_id'   => (string)$my_id,
+            'sender_name' => (string)$current_user['name'],
+            'request_id'  => (string)$req_id
+        ]);
+
+        $this->response(true, 'Request sent successfully', [
+            'request_id'        => $req_id,
+            'connection_status' => 'pending_sent'
+        ], 201);
+    }
+
+    /**
+     * POST api/respond_request
+     * Receiver accepts or rejects a pending connection request.
+     * Parameters: request_id (or sender_id), action ('accept' | 'reject')
+     */
+    public function respond_request()
+    {
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+        $request_id   = (int)$this->get_input('request_id', 0);
+        $sender_id    = (int)$this->get_input('sender_id', 0);
+        $action       = strtolower(trim((string)$this->get_input('action', 'accept')));
+
+        if (!in_array($action, ['accept', 'reject'], true)) {
+            $this->response(false, 'Invalid action. Use accept or reject', null, 422);
+        }
+
+        $req = null;
+        if ($request_id > 0) {
+            $req = $this->db->where('id', $request_id)->get('friend_requests')->row_array();
+        } elseif ($sender_id > 0) {
+            $req = $this->db->where('sender_id', $sender_id)
+                ->where('receiver_id', $my_id)
+                ->get('friend_requests')
+                ->row_array();
+        } else {
+            $this->response(false, 'request_id or sender_id is required', null, 422);
+        }
+
+        if (!$req) {
+            $this->response(false, 'Connection request not found', null, 404);
+        }
+
+        if ((int)$req['receiver_id'] !== $my_id) {
+            $this->response(false, 'Only the recipient can respond to this request', null, 403);
+        }
+
+        $new_status = ($action === 'accept') ? 'accepted' : 'rejected';
+        $now = date('Y-m-d H:i:s');
+
+        $this->db->where('id', $req['id'])->update('friend_requests', [
+            'status'     => $new_status,
+            'updated_at' => $now
+        ]);
+
+        if ($action === 'accept') {
+            $this->send_fcm_notification((int)$req['sender_id'], 'Request Accepted', "{$current_user['name']} accepted your connection request", [
+                'type'        => 'request_accepted',
+                'sender_id'   => (string)$my_id,
+                'sender_name' => (string)$current_user['name'],
+                'request_id'  => (string)$req['id']
+            ]);
+        }
+
+        $this->response(true, $action === 'accept' ? 'Request accepted! You can now chat and call.' : 'Request declined', [
+            'request_id'        => (int)$req['id'],
+            'connection_status' => ($new_status === 'accepted') ? 'accepted' : 'none'
+        ], 200);
+    }
+
+    /**
+     * POST api/cancel_request
+     * Sender cancels a pending outgoing connection request.
+     * Parameters: request_id (or receiver_id)
+     */
+    public function cancel_request()
+    {
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+        $request_id   = (int)$this->get_input('request_id', 0);
+        $receiver_id  = (int)$this->get_input('receiver_id', 0);
+
+        $this->db->where('sender_id', $my_id)->where('status', 'pending');
+        if ($request_id > 0) {
+            $this->db->where('id', $request_id);
+        } elseif ($receiver_id > 0) {
+            $this->db->where('receiver_id', $receiver_id);
+        } else {
+            $this->response(false, 'request_id or receiver_id is required', null, 422);
+        }
+
+        $req = $this->db->get('friend_requests')->row_array();
+        if (!$req) {
+            $this->response(false, 'Pending request not found', null, 404);
+        }
+
+        $this->db->where('id', $req['id'])->delete('friend_requests');
+
+        $this->response(true, 'Request cancelled', [
+            'connection_status' => 'none'
+        ], 200);
+    }
+
+    /**
+     * GET api/requests
+     * Returns incoming and outgoing pending connection requests for current user.
+     */
+    public function requests()
+    {
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+
+        $incoming_rows = $this->db->select('fr.id AS request_id, fr.sender_id, fr.created_at, u.id, u.name, u.username, u.profile_image, u.about, u.is_online, u.last_seen')
+            ->from('friend_requests fr')
+            ->join('users u', 'u.id = fr.sender_id', 'inner')
+            ->where('fr.receiver_id', $my_id)
+            ->where('fr.status', 'pending')
+            ->order_by('fr.created_at', 'DESC')
+            ->get()
+            ->result_array();
+
+        $outgoing_rows = $this->db->select('fr.id AS request_id, fr.receiver_id, fr.created_at, u.id, u.name, u.username, u.profile_image, u.about, u.is_online, u.last_seen')
+            ->from('friend_requests fr')
+            ->join('users u', 'u.id = fr.receiver_id', 'inner')
+            ->where('fr.sender_id', $my_id)
+            ->where('fr.status', 'pending')
+            ->order_by('fr.created_at', 'DESC')
+            ->get()
+            ->result_array();
+
+        $incoming = [];
+        foreach ($incoming_rows as $r) {
+            $req_id = (int)$r['request_id'];
+            $created = $r['created_at'];
+            $u = $this->format_user($r);
+            $u['request_id']   = $req_id;
+            $u['requested_at'] = $created;
+            $u['connection_status'] = 'pending_received';
+            $incoming[] = $u;
+        }
+
+        $outgoing = [];
+        foreach ($outgoing_rows as $r) {
+            $req_id = (int)$r['request_id'];
+            $created = $r['created_at'];
+            $u = $this->format_user($r);
+            $u['request_id']   = $req_id;
+            $u['requested_at'] = $created;
+            $u['connection_status'] = 'pending_sent';
+            $outgoing[] = $u;
+        }
+
+        $this->response(true, 'Requests retrieved successfully', [
+            'incoming'       => $incoming,
+            'outgoing'       => $outgoing,
+            'incoming_count' => count($incoming)
+        ], 200);
+    }
+
+    /**
+     * POST api/upload_post
+     * Uploads an Instagram-style photo post (jpg/png/webp <= 5MB) with optional caption.
+     */
+    public function upload_post()
+    {
+        $user = $this->authenticate();
+
+        if (!isset($_FILES['image']) || $_FILES['image']['error'] !== UPLOAD_ERR_OK) {
+            $this->response(false, 'Please select a valid image file to upload', null, 422);
+        }
+
+        if ((int)$_FILES['image']['size'] > self::MAX_POST_UPLOAD_BYTES) {
+            $this->response(false, 'Post image must not exceed 5MB', null, 422);
+        }
+
+        $finfo = new finfo(FILEINFO_MIME_TYPE);
+        $mime  = $finfo->file($_FILES['image']['tmp_name']);
+
+        $allowed_mimes = [
+            'image/jpeg'  => 'jpg',
+            'image/pjpeg' => 'jpg',
+            'image/png'   => 'png',
+            'image/webp'  => 'webp'
+        ];
+
+        if (!isset($allowed_mimes[$mime])) {
+            $this->response(false, 'Invalid image format. Allowed formats: JPG, PNG, WEBP', null, 422);
+        }
+
+        $ext      = $allowed_mimes[$mime];
+        $filename = 'post_' . $user['id'] . '_' . bin2hex(random_bytes(12)) . '.' . $ext;
+        $target   = FCPATH . self::UPLOAD_POSTS_DIR . $filename;
+
+        if (!move_uploaded_file($_FILES['image']['tmp_name'], $target)) {
+            $this->response(false, 'Failed to save post image to disk', null, 500);
+        }
+
+        $rel_path = self::UPLOAD_POSTS_DIR . $filename;
+        $caption  = trim((string)$this->get_input('caption', ''));
+        $now      = date('Y-m-d H:i:s');
+
+        $this->db->insert('user_posts', [
+            'user_id'    => (int)$user['id'],
+            'image_url'  => $rel_path,
+            'caption'    => $caption !== '' ? $caption : null,
+            'created_at' => $now
+        ]);
+        $post_id = (int)$this->db->insert_id();
+
+        $this->response(true, 'Photo posted successfully', [
+            'post' => [
+                'id'         => $post_id,
+                'user_id'    => (int)$user['id'],
+                'image_url'  => base_url($rel_path),
+                'caption'    => $caption,
+                'created_at' => $now
+            ]
+        ], 201);
+    }
+
+    /**
+     * GET api/user_posts
+     * Returns posts for the given user_id (or current user if omitted).
+     */
+    public function user_posts()
+    {
+        $current_user = $this->authenticate();
+        $target_id    = (int)$this->get_input('user_id', $current_user['id']);
+
+        $posts = $this->db->where('user_id', $target_id)
+            ->order_by('id', 'DESC')
+            ->get('user_posts')
+            ->result_array();
+
+        $formatted = [];
+        foreach ($posts as $p) {
+            $formatted[] = [
+                'id'         => (int)$p['id'],
+                'user_id'    => (int)$p['user_id'],
+                'image_url'  => $this->get_full_url($p['image_url']),
+                'caption'    => $p['caption'] ?? '',
+                'created_at' => $p['created_at']
+            ];
+        }
+
+        $this->response(true, 'User posts retrieved successfully', [
+            'posts' => $formatted
+        ], 200);
+    }
+
+    /**
+     * POST api/delete_post
+     * Deletes a user's own photo post.
+     */
+    public function delete_post()
+    {
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+        $post_id      = (int)$this->get_input('post_id');
+
+        if ($post_id <= 0) {
+            $this->response(false, 'post_id is required', null, 422);
+        }
+
+        $post = $this->db->where('id', $post_id)->get('user_posts')->row_array();
+        if (!$post) {
+            $this->response(false, 'Post not found', null, 404);
+        }
+        if ((int)$post['user_id'] !== $my_id) {
+            $this->response(false, 'You can only delete your own posts', null, 403);
+        }
+
+        if (!empty($post['image_url'])) {
+            $file_path = FCPATH . ltrim($post['image_url'], '/');
+            $real_dir  = realpath(FCPATH . self::UPLOAD_POSTS_DIR);
+            $real_file = realpath($file_path);
+            if ($real_dir && $real_file && strpos($real_file, $real_dir) === 0 && is_file($real_file)) {
+                @unlink($real_file);
+            }
+        }
+
+        $this->db->where('id', $post_id)->delete('user_posts');
+
+        $this->response(true, 'Post deleted successfully', [
+            'post_id' => $post_id
+        ], 200);
+    }
+
+    /**
+     * GET api/feed
+     * Returns photo posts from connected friends and self.
+     */
+    public function feed()
+    {
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+
+        $friend_rows = $this->db->where('status', 'accepted')
+            ->group_start()
+            ->where('sender_id', $my_id)
+            ->or_where('receiver_id', $my_id)
+            ->group_end()
+            ->get('friend_requests')
+            ->result_array();
+
+        $allowed_ids = [$my_id];
+        foreach ($friend_rows as $fr) {
+            $allowed_ids[] = ((int)$fr['sender_id'] === $my_id) ? (int)$fr['receiver_id'] : (int)$fr['sender_id'];
+        }
+        $allowed_ids = array_values(array_unique($allowed_ids));
+
+        $rows = $this->db->select('p.id, p.user_id, p.image_url, p.caption, p.created_at, u.name AS user_name, u.username, u.profile_image')
+            ->from('user_posts p')
+            ->join('users u', 'u.id = p.user_id', 'inner')
+            ->where_in('p.user_id', $allowed_ids)
+            ->order_by('p.id', 'DESC')
+            ->limit(50)
+            ->get()
+            ->result_array();
+
+        $posts = [];
+        foreach ($rows as $r) {
+            $posts[] = [
+                'id'         => (int)$r['id'],
+                'user_id'    => (int)$r['user_id'],
+                'image_url'  => $this->get_full_url($r['image_url']),
+                'caption'    => $r['caption'] ?? '',
+                'created_at' => $r['created_at'],
+                'user'       => [
+                    'id'            => (int)$r['user_id'],
+                    'name'          => $r['user_name'],
+                    'username'      => $r['username'],
+                    'profile_image' => !empty($r['profile_image']) ? $this->get_full_url($r['profile_image']) : null
+                ]
+            ];
+        }
+
+        $this->response(true, 'Feed retrieved successfully', [
+            'posts' => $posts
         ], 200);
     }
 
@@ -607,8 +1188,8 @@ class Api extends CI_Controller
         $my_id = (int)$current_user['id'];
 
         $sql = "SELECT c.id AS conversation_id, c.user1_id, c.user2_id, c.last_message_id, c.updated_at,
-                       u.id AS partner_id, u.name AS partner_name, u.email AS partner_email,
-                       u.mobile AS partner_mobile, u.profile_image AS partner_profile_image,
+                       u.id AS partner_id, u.name AS partner_name, u.username AS partner_username,
+                       u.email AS partner_email, u.mobile AS partner_mobile, u.profile_image AS partner_profile_image,
                        u.about AS partner_about, u.last_seen AS partner_last_seen, u.is_online AS partner_is_online,
                        m.id AS msg_id, m.sender_id AS msg_sender_id, m.receiver_id AS msg_receiver_id,
                        m.message_type AS msg_type, m.message_text AS msg_text, m.media_url AS msg_media_url,
@@ -636,15 +1217,20 @@ class Api extends CI_Controller
                 }
             }
 
+            $conn = $this->get_connection_info($my_id, (int)$r['partner_id']);
+
             $partner = [
-                'id'            => (int)$r['partner_id'],
-                'name'          => $r['partner_name'],
-                'email'         => $r['partner_email'],
-                'mobile'        => $r['partner_mobile'],
-                'profile_image' => !empty($r['partner_profile_image']) ? base_url($r['partner_profile_image']) : null,
-                'about'         => $r['partner_about'],
-                'last_seen'     => $r['partner_last_seen'],
-                'is_online'     => $partner_online
+                'id'                => (int)$r['partner_id'],
+                'name'              => $r['partner_name'],
+                'username'          => $r['partner_username'] ?? null,
+                'email'             => $r['partner_email'],
+                'mobile'            => $r['partner_mobile'],
+                'profile_image'     => !empty($r['partner_profile_image']) ? base_url($r['partner_profile_image']) : null,
+                'about'             => $r['partner_about'],
+                'last_seen'         => $r['partner_last_seen'],
+                'is_online'         => $partner_online,
+                'connection_status' => $conn['status'],
+                'request_id'        => $conn['request_id']
             ];
 
             $last_message = null;
@@ -815,6 +1401,11 @@ class Api extends CI_Controller
             $this->response(false, 'Recipient user not found', null, 404);
         }
 
+        // Instagram-style connection gate: request must be accepted before chatting
+        if (!$this->are_users_connected($sender_id, $receiver_id)) {
+            $this->response(false, 'Connection request must be accepted before sending messages', null, 403);
+        }
+
         $conv_id = $this->get_or_create_conversation($sender_id, $receiver_id);
         $now     = date('Y-m-d H:i:s');
 
@@ -887,6 +1478,11 @@ class Api extends CI_Controller
         $receiver = $this->db->select('id')->where('id', $receiver_id)->get('users')->row_array();
         if (!$receiver) {
             $this->response(false, 'Recipient user not found', null, 404);
+        }
+
+        // Instagram-style connection gate: request must be accepted before sending media
+        if (!$this->are_users_connected($sender_id, $receiver_id)) {
+            $this->response(false, 'Connection request must be accepted before sending media', null, 403);
         }
 
         if (!isset($_FILES['file']) || $_FILES['file']['error'] !== UPLOAD_ERR_OK) {
@@ -1532,7 +2128,7 @@ class Api extends CI_Controller
 
         // Active members
         $members_sql = "SELECT gm.id AS membership_id, gm.role, gm.joined_at,
-                               u.id AS user_id, u.name, u.email, u.mobile, u.profile_image,
+                               u.id AS user_id, u.name, u.username, u.email, u.mobile, u.profile_image,
                                u.about, u.is_online, u.last_seen
                         FROM group_members gm
                         INNER JOIN users u ON u.id = gm.user_id
@@ -1544,7 +2140,7 @@ class Api extends CI_Controller
         $pending_requests = [];
         if ($my_membership['role'] === 'admin') {
             $pending_sql = "SELECT gm.id AS request_id, gm.joined_at AS requested_at, gm.invited_by,
-                                   u.id AS user_id, u.name, u.email, u.mobile, u.profile_image,
+                                   u.id AS user_id, u.name, u.username, u.email, u.mobile, u.profile_image,
                                    inv.name AS invited_by_name
                             FROM group_members gm
                             INNER JOIN users u ON u.id = gm.user_id
@@ -1707,7 +2303,7 @@ class Api extends CI_Controller
         $file_size = (int)$file['size'];
         $ext       = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
 
-        if ($file_size > self::MAX_MEDIA_BYTES) {
+        if ($file_size > self::MAX_UPLOAD_BYTES) {
             $this->response(false, 'File size exceeds 2 MB limit', null, 413);
         }
 
@@ -1827,19 +2423,25 @@ class Api extends CI_Controller
             $this->response(false, 'Access denied. You are not an active member of this group.', null, 403);
         }
 
-        $this->db->select('m.*, u.name AS sender_name, u.profile_image AS sender_avatar')
+        $this->db->select('m.*, u.name AS sender_name, u.username AS sender_username, u.profile_image AS sender_avatar')
             ->from('messages m')
             ->join('users u', 'u.id = m.sender_id', 'inner')
             ->where('m.group_id', $group_id);
 
         if ($after_id > 0) {
             $this->db->where('m.id >', $after_id);
+            $messages = $this->db->order_by('m.id', 'ASC')
+                ->limit($limit)
+                ->get()
+                ->result_array();
+        } else {
+            // Always fetch the MOST RECENT messages when loading/full-syncing a group
+            $messages = $this->db->order_by('m.id', 'DESC')
+                ->limit($limit)
+                ->get()
+                ->result_array();
+            $messages = array_reverse($messages);
         }
-
-        $messages = $this->db->order_by('m.id', 'ASC')
-            ->limit($limit)
-            ->get()
-            ->result_array();
 
         // Filter soft-deleted messages
         $clean_msgs = [];
@@ -1851,6 +2453,7 @@ class Api extends CI_Controller
                 'group_id'        => (int)$m['group_id'],
                 'sender_id'       => (int)$m['sender_id'],
                 'sender_name'     => $m['sender_name'],
+                'sender_username' => $m['sender_username'] ?? null,
                 'sender_avatar'   => $m['sender_avatar'] ?: '',
                 'message_type'    => $m['message_type'],
                 'message_text'    => $is_del ? 'This message was deleted' : $m['message_text'],
@@ -2347,13 +2950,16 @@ class Api extends CI_Controller
         $my_id        = (int)$current_user['id'];
         $receiver_id  = (int)$this->get_input('receiver_id');
         $call_type    = strtolower(trim((string)$this->get_input('call_type'))) === 'video' ? 'video' : 'audio';
-        $offer_sdp    = $this->get_input('offer_sdp');
+        $offer_sdp    = $this->normalize_sdp($this->get_input('offer_sdp', null, false));
 
         if (empty($receiver_id)) {
             $this->response(false, 'receiver_id is required', null, 422);
         }
         if ($receiver_id === $my_id) {
             $this->response(false, 'You cannot call yourself', null, 422);
+        }
+        if (empty($offer_sdp)) {
+            $this->response(false, 'Valid offer_sdp is required to initiate a call', null, 422);
         }
 
         // Verify receiver exists
@@ -2362,32 +2968,50 @@ class Api extends CI_Controller
             $this->response(false, 'Receiver not found', null, 404);
         }
 
-        // Auto-expire stale ringing calls older than 30 seconds
+        // Instagram-style connection gate: request must be accepted before calling
+        if (!$this->are_users_connected($my_id, $receiver_id)) {
+            $this->response(false, 'Connection request must be accepted before starting a call', null, 403);
+        }
+
+        // Auto-expire stale ringing calls older than 40 seconds
         $this->db->query("
             UPDATE `calls`
             SET status = 'missed', ended_at = NOW(), updated_at = NOW()
             WHERE status = 'ringing'
-              AND created_at < DATE_SUB(NOW(), INTERVAL 30 SECOND)
+              AND created_at < DATE_SUB(NOW(), INTERVAL 40 SECOND)
         ");
 
-        // If caller previously dialed this receiver and it's still ringing, cancel prior ringing attempt
+        // Self-heal stale accepted calls older than 2 hours where hangup was never delivered
         $this->db->query("
             UPDATE `calls`
-            SET status = 'cancelled', ended_at = NOW(), updated_at = NOW()
-            WHERE caller_id = ? AND receiver_id = ? AND status = 'ringing'
-        ", [$my_id, $receiver_id]);
+            SET status = 'ended', ended_at = NOW(), updated_at = NOW()
+            WHERE status = 'accepted'
+              AND updated_at < DATE_SUB(NOW(), INTERVAL 2 HOUR)
+        ");
 
-        // Check if receiver is already in an active connected call (accepted)
-        // OR ringing with someone else in the last 25 seconds
+        // If caller is starting a new call, cleanly close any orphaned open sessions involving caller
+        $this->db->query("
+            UPDATE `calls`
+            SET status = IF(status = 'ringing', 'cancelled', 'ended'),
+                ended_at = NOW(),
+                updated_at = NOW()
+            WHERE (caller_id = ? OR receiver_id = ?)
+              AND status IN ('ringing', 'accepted')
+              AND (caller_id = ? AND receiver_id = ? OR updated_at < DATE_SUB(NOW(), INTERVAL 90 SECOND))
+        ", [$my_id, $my_id, $my_id, $receiver_id]);
+
+        // Check if receiver is already in a live active call with someone else
         $busy_check = $this->db->query("
             SELECT id FROM `calls`
             WHERE (receiver_id = ? OR caller_id = ?)
+              AND caller_id != ?
+              AND receiver_id != ?
               AND (
                 status = 'accepted'
-                OR (status = 'ringing' AND updated_at >= DATE_SUB(NOW(), INTERVAL 25 SECOND) AND caller_id != ?)
+                OR (status = 'ringing' AND updated_at >= DATE_SUB(NOW(), INTERVAL 35 SECOND))
               )
             LIMIT 1
-        ", [$receiver_id, $receiver_id, $my_id])->row_array();
+        ", [$receiver_id, $receiver_id, $my_id, $my_id])->row_array();
 
         if ($busy_check) {
             $this->db->insert('calls', [
@@ -2464,10 +3088,13 @@ class Api extends CI_Controller
         $current_user = $this->authenticate();
         $my_id        = (int)$current_user['id'];
         $call_id      = (int)$this->get_input('call_id');
-        $answer_sdp   = $this->get_input('answer_sdp');
+        $answer_sdp   = $this->normalize_sdp($this->get_input('answer_sdp', null, false));
 
         if (empty($call_id)) {
             $this->response(false, 'call_id is required', null, 422);
+        }
+        if (empty($answer_sdp)) {
+            $this->response(false, 'Valid answer_sdp is required to answer call', null, 422);
         }
 
         $call = $this->db->where('id', $call_id)->get('calls')->row_array();
@@ -2695,10 +3322,55 @@ class Api extends CI_Controller
             'receiver_id'      => (int)$call['receiver_id'],
             'call_type'        => $call['call_type'],
             'status'           => $call['status'],
-            'offer_sdp'        => $call['offer_sdp'],
-            'answer_sdp'       => $call['answer_sdp'],
+            'offer_sdp'        => $this->normalize_sdp($call['offer_sdp']),
+            'answer_sdp'       => $this->normalize_sdp($call['answer_sdp']),
             'started_at'       => $call['started_at'],
             'duration_seconds' => (int)$call['duration_seconds']
+        ], 200);
+    }
+
+    /**
+     * GET api/incoming_call
+     * Polling fallback to detect incoming ringing calls even when push notifications are disabled.
+     */
+    public function incoming_call()
+    {
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+
+        // Auto-expire stale ringing calls older than 40 seconds
+        $this->db->query("
+            UPDATE `calls`
+            SET status = 'missed', ended_at = NOW(), updated_at = NOW()
+            WHERE status = 'ringing'
+              AND created_at < DATE_SUB(NOW(), INTERVAL 40 SECOND)
+        ");
+
+        $row = $this->db->select('c.id, c.caller_id, c.receiver_id, c.call_type, c.status, c.created_at, u.name AS caller_name, u.username AS caller_username, u.profile_image AS caller_avatar')
+            ->from('calls c')
+            ->join('users u', 'u.id = c.caller_id', 'inner')
+            ->where('c.receiver_id', $my_id)
+            ->where('c.status', 'ringing')
+            ->order_by('c.id', 'DESC')
+            ->limit(1)
+            ->get()
+            ->row_array();
+
+        if (!$row) {
+            $this->response(true, 'No incoming call', ['call' => null], 200);
+        }
+
+        $this->response(true, 'Incoming call active', [
+            'call' => [
+                'call_id'         => (int)$row['id'],
+                'caller_id'       => (int)$row['caller_id'],
+                'caller_name'     => $row['caller_name'],
+                'caller_username' => $row['caller_username'] ?? null,
+                'caller_avatar'   => !empty($row['caller_avatar']) ? $this->get_full_url($row['caller_avatar']) : null,
+                'call_type'       => $row['call_type'],
+                'status'          => $row['status'],
+                'created_at'      => $row['created_at']
+            ]
         ], 200);
     }
 
@@ -2718,15 +3390,26 @@ class Api extends CI_Controller
             $this->response(false, 'call_id and payload are required', null, 422);
         }
 
+        $call = $this->db->where('id', $call_id)->get('calls')->row_array();
+        if (!$call || ((int)$call['caller_id'] !== $my_id && (int)$call['receiver_id'] !== $my_id)) {
+            $this->response(false, 'Not authorized for this call', null, 403);
+        }
+
         $sig_type = ($type === 'hangup') ? 'hangup' : 'ice_candidate';
+        $now = date('Y-m-d H:i:s');
 
         $this->db->insert('call_signals', [
             'call_id'    => $call_id,
             'sender_id'  => $my_id,
             'type'       => $sig_type,
             'payload'    => is_string($payload) ? $payload : json_encode($payload),
-            'created_at' => date('Y-m-d H:i:s')
+            'created_at' => $now
         ]);
+
+        // Refresh updated_at on active calls so live sessions never time out prematurely
+        if ($call['status'] === 'accepted') {
+            $this->db->where('id', $call_id)->update('calls', ['updated_at' => $now]);
+        }
 
         $this->response(true, 'Signal sent', [
             'signal_id' => (int)$this->db->insert_id()
@@ -2783,8 +3466,8 @@ class Api extends CI_Controller
         $offset       = max(0, (int)($this->get_input('offset') ?: 0));
 
         $sql = "SELECT c.*,
-                       caller.name AS caller_name, caller.profile_image AS caller_image,
-                       receiver.name AS receiver_name, receiver.profile_image AS receiver_image
+                       caller.name AS caller_name, caller.username AS caller_username, caller.profile_image AS caller_image,
+                       receiver.name AS receiver_name, receiver.username AS receiver_username, receiver.profile_image AS receiver_image
                 FROM `calls` c
                 INNER JOIN users caller ON caller.id = c.caller_id
                 INNER JOIN users receiver ON receiver.id = c.receiver_id
@@ -2799,6 +3482,7 @@ class Api extends CI_Controller
             $is_outgoing = ((int)$r['caller_id'] === $my_id);
             $partner_id = $is_outgoing ? (int)$r['receiver_id'] : (int)$r['caller_id'];
             $partner_name = $is_outgoing ? $r['receiver_name'] : $r['caller_name'];
+            $partner_username = $is_outgoing ? ($r['receiver_username'] ?? null) : ($r['caller_username'] ?? null);
             $partner_image = $is_outgoing ? $r['receiver_image'] : $r['caller_image'];
 
             $calls[] = [
@@ -2810,6 +3494,7 @@ class Api extends CI_Controller
                 'partner'          => [
                     'id'            => $partner_id,
                     'name'          => $partner_name,
+                    'username'      => $partner_username,
                     'profile_image' => !empty($partner_image) ? $this->get_full_url($partner_image) : null
                 ],
                 'started_at'       => $r['started_at'],
@@ -2820,6 +3505,485 @@ class Api extends CI_Controller
 
         $this->response(true, 'Call logs retrieved', [
             'calls' => $calls
+        ], 200);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | GROUP VOICE & VIDEO CALLING ENDPOINTS (MULTI-PEER MESH WEBRTC)
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Helper: formats all participants for a group call session
+     */
+    private function get_group_call_participants_list($group_call_id)
+    {
+        $sql = "SELECT gcp.user_id, gcp.status, gcp.joined_at, gcp.left_at, gcp.updated_at,
+                       u.name, u.username, u.profile_image
+                FROM `group_call_participants` gcp
+                INNER JOIN `users` u ON u.id = gcp.user_id
+                WHERE gcp.group_call_id = ?
+                ORDER BY (gcp.status = 'joined') DESC, gcp.id ASC";
+        $rows = $this->db->query($sql, [(int)$group_call_id])->result_array();
+        $list = [];
+        foreach ($rows as $r) {
+            $list[] = [
+                'user_id'       => (int)$r['user_id'],
+                'name'          => $r['name'],
+                'username'      => $r['username'] ?? null,
+                'profile_image' => !empty($r['profile_image']) ? $this->get_full_url($r['profile_image']) : null,
+                'status'        => $r['status'],
+                'joined_at'     => $r['joined_at'],
+            ];
+        }
+        return $list;
+    }
+
+    /**
+     * POST api/group_call_start
+     * Starts or joins an active group voice/video call and rings other active group members.
+     */
+    public function group_call_start()
+    {
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+        $group_id     = (int)$this->get_input('group_id');
+        $call_type    = strtolower(trim((string)$this->get_input('call_type'))) === 'audio' ? 'audio' : 'video';
+
+        if (empty($group_id)) {
+            $this->response(false, 'group_id is required', null, 422);
+        }
+
+        // Verify caller is an active group member
+        $membership = $this->db->where('group_id', $group_id)
+            ->where('user_id', $my_id)
+            ->where('status', 'active')
+            ->get('group_members')
+            ->row_array();
+
+        if (!$membership) {
+            $this->response(false, 'You must be an active member of this group to start a call', null, 403);
+        }
+
+        $group = $this->db->where('id', $group_id)->get('groups')->row_array();
+        if (!$group) {
+            $this->response(false, 'Group not found', null, 404);
+        }
+
+        $now = date('Y-m-d H:i:s');
+
+        // Auto-close orphaned active group calls older than 2 hours
+        $this->db->query("
+            UPDATE `group_calls`
+            SET status = 'ended', ended_at = NOW()
+            WHERE status = 'active'
+              AND created_at < DATE_SUB(NOW(), INTERVAL 2 HOUR)
+        ");
+
+        // Reuse active call in this group if someone is already in it, otherwise create fresh
+        $active_call = $this->db->where('group_id', $group_id)
+            ->where('status', 'active')
+            ->order_by('id', 'DESC')
+            ->get('group_calls')
+            ->row_array();
+
+        if ($active_call) {
+            $joined_count = (int)$this->db->where('group_call_id', (int)$active_call['id'])
+                ->where('status', 'joined')
+                ->count_all_results('group_call_participants');
+            if ($joined_count === 0) {
+                $this->db->where('id', (int)$active_call['id'])->update('group_calls', [
+                    'status'   => 'ended',
+                    'ended_at' => $now
+                ]);
+                $active_call = null;
+            }
+        }
+
+        $is_new_call = false;
+        if ($active_call) {
+            $group_call_id = (int)$active_call['id'];
+            $call_type = $active_call['call_type'];
+        } else {
+            $is_new_call = true;
+            $this->db->insert('group_calls', [
+                'group_id'     => $group_id,
+                'initiator_id' => $my_id,
+                'call_type'    => $call_type,
+                'status'       => 'active',
+                'created_at'   => $now,
+                'ended_at'     => null
+            ]);
+            $group_call_id = (int)$this->db->insert_id();
+        }
+
+        // Upsert current user as joined
+        $existing_me = $this->db->where('group_call_id', $group_call_id)
+            ->where('user_id', $my_id)
+            ->get('group_call_participants')
+            ->row_array();
+
+        if ($existing_me) {
+            $this->db->where('id', (int)$existing_me['id'])->update('group_call_participants', [
+                'status'     => 'joined',
+                'joined_at'  => $now,
+                'left_at'    => null,
+                'updated_at' => $now
+            ]);
+        } else {
+            $this->db->insert('group_call_participants', [
+                'group_call_id' => $group_call_id,
+                'user_id'       => $my_id,
+                'status'        => 'joined',
+                'joined_at'     => $now,
+                'left_at'       => null,
+                'updated_at'    => $now
+            ]);
+        }
+
+        // If new call, ring all other active group members & dispatch FCM
+        if ($is_new_call) {
+            $other_members = $this->db->select('user_id')
+                ->where('group_id', $group_id)
+                ->where('status', 'active')
+                ->where('user_id !=', $my_id)
+                ->get('group_members')
+                ->result_array();
+
+            $group_icon = !empty($group['icon']) ? $this->get_full_url($group['icon']) : '';
+            $call_label = ($call_type === 'video') ? 'Incoming Group Video Call' : 'Incoming Group Voice Call';
+
+            foreach ($other_members as $m) {
+                $uid = (int)$m['user_id'];
+                $this->db->query(
+                    "INSERT INTO `group_call_participants` (group_call_id, user_id, status, updated_at)
+                     VALUES (?, ?, 'ringing', ?)
+                     ON DUPLICATE KEY UPDATE status = 'ringing', updated_at = VALUES(updated_at)",
+                    [$group_call_id, $uid, $now]
+                );
+
+                $this->send_fcm_notification($uid, $group['title'], "{$current_user['name']} started a {$call_type} call", [
+                    'type'          => 'incoming_group_call',
+                    'group_call_id' => (string)$group_call_id,
+                    'group_id'      => (string)$group_id,
+                    'group_title'   => (string)$group['title'],
+                    'group_icon'    => (string)$group_icon,
+                    'caller_id'     => (string)$my_id,
+                    'caller_name'   => (string)$current_user['name'],
+                    'call_type'     => (string)$call_type
+                ]);
+            }
+        }
+
+        $participants = $this->get_group_call_participants_list($group_call_id);
+
+        $this->response(true, 'Group call started', [
+            'group_call_id' => $group_call_id,
+            'group_id'      => $group_id,
+            'group_title'   => $group['title'],
+            'group_icon'    => !empty($group['icon']) ? $this->get_full_url($group['icon']) : null,
+            'call_type'     => $call_type,
+            'status'        => 'active',
+            'participants'  => $participants,
+            'created_at'    => $now
+        ], 201);
+    }
+
+    /**
+     * POST api/group_call_join
+     * Joins an active group call as a participant.
+     */
+    public function group_call_join()
+    {
+        $current_user  = $this->authenticate();
+        $my_id         = (int)$current_user['id'];
+        $group_call_id = (int)$this->get_input('group_call_id');
+
+        if (empty($group_call_id)) {
+            $this->response(false, 'group_call_id is required', null, 422);
+        }
+
+        $gc = $this->db->where('id', $group_call_id)->get('group_calls')->row_array();
+        if (!$gc || $gc['status'] !== 'active') {
+            $this->response(false, 'Group call has ended', null, 404);
+        }
+
+        $membership = $this->db->where('group_id', (int)$gc['group_id'])
+            ->where('user_id', $my_id)
+            ->where('status', 'active')
+            ->get('group_members')
+            ->row_array();
+
+        if (!$membership) {
+            $this->response(false, 'You are not an active member of this group', null, 403);
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $this->db->query(
+            "INSERT INTO `group_call_participants` (group_call_id, user_id, status, joined_at, left_at, updated_at)
+             VALUES (?, ?, 'joined', ?, NULL, ?)
+             ON DUPLICATE KEY UPDATE status = 'joined', joined_at = ?, left_at = NULL, updated_at = ?",
+            [$group_call_id, $my_id, $now, $now, $now, $now]
+        );
+
+        $group = $this->db->where('id', (int)$gc['group_id'])->get('groups')->row_array();
+        $participants = $this->get_group_call_participants_list($group_call_id);
+
+        $this->response(true, 'Joined group call', [
+            'group_call_id' => $group_call_id,
+            'group_id'      => (int)$gc['group_id'],
+            'group_title'   => $group['title'] ?? 'Group Call',
+            'group_icon'    => !empty($group['icon']) ? $this->get_full_url($group['icon']) : null,
+            'call_type'     => $gc['call_type'],
+            'status'        => 'active',
+            'participants'  => $participants
+        ], 200);
+    }
+
+    /**
+     * POST api/group_call_leave
+     * Leaves or declines a group call and ends the session once all joined participants leave.
+     */
+    public function group_call_leave()
+    {
+        $current_user  = $this->authenticate();
+        $my_id         = (int)$current_user['id'];
+        $group_call_id = (int)$this->get_input('group_call_id');
+        $action        = strtolower(trim((string)$this->get_input('action', 'left')));
+        $final_state   = ($action === 'declined') ? 'declined' : 'left';
+
+        if (empty($group_call_id)) {
+            $this->response(false, 'group_call_id is required', null, 422);
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $this->db->where('group_call_id', $group_call_id)
+            ->where('user_id', $my_id)
+            ->update('group_call_participants', [
+                'status'     => $final_state,
+                'left_at'    => $now,
+                'updated_at' => $now
+            ]);
+
+        // Notify remaining joined peers of departure
+        $joined = $this->db->select('user_id')
+            ->where('group_call_id', $group_call_id)
+            ->where('status', 'joined')
+            ->where('user_id !=', $my_id)
+            ->get('group_call_participants')
+            ->result_array();
+
+        foreach ($joined as $j) {
+            $this->db->insert('group_call_signals', [
+                'group_call_id'  => $group_call_id,
+                'sender_id'      => $my_id,
+                'target_user_id' => (int)$j['user_id'],
+                'type'           => 'leave',
+                'payload'        => json_encode(['user_id' => $my_id]),
+                'created_at'     => $now
+            ]);
+        }
+
+        if (count($joined) === 0) {
+            $this->db->where('id', $group_call_id)->update('group_calls', [
+                'status'   => 'ended',
+                'ended_at' => $now
+            ]);
+        }
+
+        $this->response(true, "Group call {$final_state}", [
+            'group_call_id' => $group_call_id,
+            'status'        => count($joined) === 0 ? 'ended' : 'active'
+        ], 200);
+    }
+
+    /**
+     * GET api/group_call_status
+     * Returns live status and participant roster for a group call.
+     */
+    public function group_call_status()
+    {
+        $current_user  = $this->authenticate();
+        $my_id         = (int)$current_user['id'];
+        $group_call_id = (int)$this->get_input('group_call_id');
+
+        if (empty($group_call_id)) {
+            $this->response(false, 'group_call_id is required', null, 422);
+        }
+
+        $gc = $this->db->where('id', $group_call_id)->get('group_calls')->row_array();
+        if (!$gc) {
+            $this->response(false, 'Group call not found', null, 404);
+        }
+
+        // Verify membership
+        $membership = $this->db->where('group_id', (int)$gc['group_id'])
+            ->where('user_id', $my_id)
+            ->where('status', 'active')
+            ->get('group_members')
+            ->row_array();
+        if (!$membership) {
+            $this->response(false, 'Not authorized', null, 403);
+        }
+
+        // Expire un-answered ringing invites older than 45 seconds
+        $this->db->query("
+            UPDATE `group_call_participants`
+            SET status = 'left', updated_at = NOW()
+            WHERE group_call_id = ? AND status = 'ringing' AND updated_at < DATE_SUB(NOW(), INTERVAL 45 SECOND)
+        ", [$group_call_id]);
+
+        $participants = $this->get_group_call_participants_list($group_call_id);
+        $joined_count = 0;
+        foreach ($participants as $p) {
+            if ($p['status'] === 'joined') $joined_count++;
+        }
+
+        if ($gc['status'] === 'active' && $joined_count === 0) {
+            $this->db->where('id', $group_call_id)->update('group_calls', [
+                'status'   => 'ended',
+                'ended_at' => date('Y-m-d H:i:s')
+            ]);
+            $gc['status'] = 'ended';
+        }
+
+        $this->response(true, 'Group call status', [
+            'group_call_id' => $group_call_id,
+            'group_id'      => (int)$gc['group_id'],
+            'call_type'     => $gc['call_type'],
+            'status'        => $gc['status'],
+            'participants'  => $participants
+        ], 200);
+    }
+
+    /**
+     * GET api/incoming_group_call
+     * Polling fallback for incoming group voice/video calls.
+     */
+    public function incoming_group_call()
+    {
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+
+        $row = $this->db->select('gc.id AS group_call_id, gc.group_id, gc.initiator_id, gc.call_type, gc.created_at, g.title AS group_title, g.icon AS group_icon, u.name AS caller_name')
+            ->from('group_call_participants gcp')
+            ->join('group_calls gc', 'gc.id = gcp.group_call_id', 'inner')
+            ->join('groups g', 'g.id = gc.group_id', 'inner')
+            ->join('users u', 'u.id = gc.initiator_id', 'inner')
+            ->where('gcp.user_id', $my_id)
+            ->where('gcp.status', 'ringing')
+            ->where('gc.status', 'active')
+            ->where('gc.created_at >=', date('Y-m-d H:i:s', time() - 45))
+            ->order_by('gc.id', 'DESC')
+            ->limit(1)
+            ->get()
+            ->row_array();
+
+        if (!$row) {
+            $this->response(true, 'No incoming group call', ['group_call' => null], 200);
+        }
+
+        $this->response(true, 'Incoming group call active', [
+            'group_call' => [
+                'group_call_id' => (int)$row['group_call_id'],
+                'group_id'      => (int)$row['group_id'],
+                'group_title'   => $row['group_title'],
+                'group_icon'    => !empty($row['group_icon']) ? $this->get_full_url($row['group_icon']) : null,
+                'caller_id'     => (int)$row['initiator_id'],
+                'caller_name'   => $row['caller_name'],
+                'call_type'     => $row['call_type'],
+                'created_at'    => $row['created_at']
+            ]
+        ], 200);
+    }
+
+    /**
+     * POST api/group_call_signal
+     * Routes targeted offer/answer/ICE candidate between two participants in a group call.
+     */
+    public function group_call_signal()
+    {
+        $current_user   = $this->authenticate();
+        $my_id          = (int)$current_user['id'];
+        $group_call_id  = (int)$this->get_input('group_call_id');
+        $target_user_id = (int)$this->get_input('target_user_id');
+        $type           = strtolower(trim((string)$this->get_input('type')));
+        $raw_payload    = $this->get_input('payload', null, false);
+
+        if (empty($group_call_id) || empty($target_user_id) || empty($raw_payload)) {
+            $this->response(false, 'group_call_id, target_user_id, and payload are required', null, 422);
+        }
+
+        if (!in_array($type, ['offer', 'answer', 'ice_candidate', 'leave'])) {
+            $this->response(false, 'Invalid signal type', null, 422);
+        }
+
+        $payload_arr = is_array($raw_payload) ? $raw_payload : json_decode((string)$raw_payload, true);
+        if (is_array($payload_arr) && !empty($payload_arr['sdp'])) {
+            $payload_arr['sdp'] = $this->normalize_sdp($payload_arr['sdp']);
+        }
+        $payload_str = is_array($payload_arr) ? json_encode($payload_arr) : (string)$raw_payload;
+
+        $now = date('Y-m-d H:i:s');
+        $this->db->insert('group_call_signals', [
+            'group_call_id'  => $group_call_id,
+            'sender_id'      => $my_id,
+            'target_user_id' => $target_user_id,
+            'type'           => $type,
+            'payload'        => $payload_str,
+            'created_at'     => $now
+        ]);
+
+        // Keep participant heartbeat fresh
+        $this->db->where('group_call_id', $group_call_id)
+            ->where('user_id', $my_id)
+            ->update('group_call_participants', ['updated_at' => $now]);
+
+        $this->response(true, 'Group signal sent', [
+            'signal_id' => (int)$this->db->insert_id()
+        ], 201);
+    }
+
+    /**
+     * GET api/group_call_signals
+     * Fetches targeted WebRTC signals sent to current user in this group call.
+     */
+    public function group_call_signals()
+    {
+        $current_user  = $this->authenticate();
+        $my_id         = (int)$current_user['id'];
+        $group_call_id = (int)$this->get_input('group_call_id');
+        $after_id      = (int)$this->get_input('after_id', 0);
+
+        if (empty($group_call_id)) {
+            $this->response(false, 'group_call_id is required', null, 422);
+        }
+
+        $rows = $this->db->where('group_call_id', $group_call_id)
+            ->where('target_user_id', $my_id)
+            ->where('id >', $after_id)
+            ->order_by('id', 'ASC')
+            ->get('group_call_signals')
+            ->result_array();
+
+        $formatted = [];
+        foreach ($rows as $s) {
+            $payload = json_decode($s['payload'], true);
+            if (is_array($payload) && !empty($payload['sdp'])) {
+                $payload['sdp'] = $this->normalize_sdp($payload['sdp']);
+            }
+            $formatted[] = [
+                'id'         => (int)$s['id'],
+                'sender_id'  => (int)$s['sender_id'],
+                'type'       => $s['type'],
+                'payload'    => $payload !== null ? $payload : $s['payload'],
+                'created_at' => $s['created_at']
+            ];
+        }
+
+        $this->response(true, 'Group signals retrieved', [
+            'signals' => $formatted
         ], 200);
     }
 
@@ -2868,6 +4032,9 @@ class Api extends CI_Controller
      */
     private function broadcast_group_fcm($group_id, $sender_id, $title, $body, array $data = [])
     {
+        if (!self::NOTIFICATIONS_ENABLED) {
+            return;
+        }
         try {
             $members = $this->db->select('user_id')
                 ->where('group_id', (int)$group_id)
@@ -3024,7 +4191,7 @@ class Api extends CI_Controller
     /**
      * Extracts input parameter supporting JSON body, form-data, and query parameters.
      */
-    private function get_input($key = null, $default = null)
+    private function get_input($key = null, $default = null, $trim = true)
     {
         static $input_data = null;
 
@@ -3090,10 +4257,85 @@ class Api extends CI_Controller
 
         if (array_key_exists($key, $input_data)) {
             $val = $input_data[$key];
-            return is_string($val) ? trim($val) : $val;
+            return ($trim && is_string($val)) ? trim($val) : $val;
         }
 
         return $default;
+    }
+
+    private function normalize_username($username)
+    {
+        return strtolower(ltrim(trim((string)$username), '@'));
+    }
+
+    private function validate_username($username)
+    {
+        return (bool)preg_match('/^[a-z0-9._]{3,30}$/', (string)$username);
+    }
+
+    private function normalize_sdp($sdp)
+    {
+        if (!is_string($sdp) || trim($sdp) === '') {
+            return null;
+        }
+        $normalized = str_replace(["\r\n", "\r"], "\n", $sdp);
+        $normalized = str_replace("\n", "\r\n", $normalized);
+        if (substr($normalized, -2) !== "\r\n") {
+            $normalized .= "\r\n";
+        }
+        return $normalized;
+    }
+
+    private function get_full_url($path)
+    {
+        if (empty($path)) {
+            return null;
+        }
+        if (preg_match('/^https?:\/\//i', $path)) {
+            return $path;
+        }
+        return base_url(ltrim($path, '/'));
+    }
+
+    private function get_connection_info($my_id, $other_id)
+    {
+        $my_id    = (int)$my_id;
+        $other_id = (int)$other_id;
+        if ($my_id <= 0 || $other_id <= 0) {
+            return ['status' => 'none', 'request_id' => null];
+        }
+        if ($my_id === $other_id) {
+            return ['status' => 'self', 'request_id' => null];
+        }
+
+        $req = $this->db->group_start()
+            ->group_start()->where('sender_id', $my_id)->where('receiver_id', $other_id)->group_end()
+            ->or_group_start()->where('sender_id', $other_id)->where('receiver_id', $my_id)->group_end()
+            ->group_end()
+            ->get('friend_requests')
+            ->row_array();
+
+        if (!$req) {
+            return ['status' => 'none', 'request_id' => null];
+        }
+
+        $status = $req['status'];
+        if ($status === 'pending') {
+            $status = ((int)$req['sender_id'] === $my_id) ? 'pending_sent' : 'pending_received';
+        } elseif ($status === 'rejected') {
+            $status = 'none';
+        }
+
+        return [
+            'status'     => $status,
+            'request_id' => (int)$req['id']
+        ];
+    }
+
+    private function are_users_connected($user_a, $user_b)
+    {
+        $info = $this->get_connection_info($user_a, $user_b);
+        return $info['status'] === 'accepted';
     }
 
     /**
@@ -3219,6 +4461,10 @@ class Api extends CI_Controller
             $this->response(false, 'Unauthorized: User not found', null, 401);
         }
 
+        if ((int)($user['is_blocked'] ?? 0) === 1 || (int)($user['role'] ?? 0) === 1) {
+            $this->response(false, 'Your account has been blocked by an administrator. Access denied.', ['blocked' => true], 403);
+        }
+
         return $user;
     }
 
@@ -3285,6 +4531,7 @@ class Api extends CI_Controller
         $dirs = [
             FCPATH . self::UPLOAD_PROFILE_DIR,
             FCPATH . self::UPLOAD_CHAT_DIR,
+            FCPATH . self::UPLOAD_POSTS_DIR,
             APPPATH . 'cache/'
         ];
 
@@ -3449,10 +4696,151 @@ class Api extends CI_Controller
                     `id` INT(10) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
                     `call_id` INT(10) UNSIGNED NOT NULL,
                     `sender_id` INT(10) UNSIGNED NOT NULL,
-                    `type` ENUM('ice_candidate', 'hangup') NOT NULL,
+                    `type` ENUM('ice_candidate', 'answer', 'offer', 'hangup') NOT NULL,
                     `payload` MEDIUMTEXT NOT NULL,
                     `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     INDEX `idx_signals_call_id` (`call_id`, `id`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            } else {
+                try {
+                    $this->db->query("ALTER TABLE `call_signals` MODIFY COLUMN `type` ENUM('ice_candidate', 'answer', 'offer', 'hangup') NOT NULL");
+                } catch (\Throwable $e) {}
+            }
+
+            // 6. Ensure users.username and admin/block columns exist
+            if ($this->db->table_exists('users')) {
+                $user_fields = $this->db->list_fields('users');
+                if (!in_array('username', $user_fields)) {
+                    $this->db->query("ALTER TABLE `users` ADD COLUMN `username` VARCHAR(50) NULL DEFAULT NULL AFTER `name`, ADD UNIQUE KEY `uniq_users_username` (`username`)");
+                }
+                if (!in_array('role', $user_fields)) {
+                    $this->db->query("ALTER TABLE `users` ADD COLUMN `role` TINYINT(1) NOT NULL DEFAULT 0 AFTER `password_hash`");
+                }
+                if (!in_array('is_blocked', $user_fields)) {
+                    $this->db->query("ALTER TABLE `users` ADD COLUMN `is_blocked` TINYINT(1) NOT NULL DEFAULT 0 AFTER `is_online`");
+                }
+                if (!in_array('blocked_at', $user_fields)) {
+                    $this->db->query("ALTER TABLE `users` ADD COLUMN `blocked_at` DATETIME NULL DEFAULT NULL AFTER `is_blocked`");
+                }
+                if (!in_array('block_reason', $user_fields)) {
+                    $this->db->query("ALTER TABLE `users` ADD COLUMN `block_reason` VARCHAR(255) NULL DEFAULT NULL AFTER `blocked_at`");
+                }
+            }
+
+            // 7. Ensure friend_requests table exists
+            if (!$this->db->table_exists('friend_requests')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `friend_requests` (
+                    `id` INT(10) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    `sender_id` INT(10) UNSIGNED NOT NULL,
+                    `receiver_id` INT(10) UNSIGNED NOT NULL,
+                    `status` ENUM('pending', 'accepted', 'rejected') NOT NULL DEFAULT 'pending',
+                    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    UNIQUE KEY `uniq_request_pair` (`sender_id`, `receiver_id`),
+                    INDEX `idx_req_receiver_status` (`receiver_id`, `status`),
+                    INDEX `idx_req_sender_status` (`sender_id`, `status`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            }
+
+            // 8. Ensure user_posts table exists
+            if (!$this->db->table_exists('user_posts')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `user_posts` (
+                    `id` INT(10) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    `user_id` INT(10) UNSIGNED NOT NULL,
+                    `image_url` VARCHAR(255) NOT NULL,
+                    `caption` TEXT NULL DEFAULT NULL,
+                    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    INDEX `idx_posts_user_id` (`user_id`, `created_at`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            }
+
+            // 9. Ensure reports and announcements tables and required columns exist
+            if (!$this->db->table_exists('reports')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `reports` (
+                    `id` INT(10) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    `reporter_id` INT(10) UNSIGNED NOT NULL,
+                    `reported_user_id` INT(10) UNSIGNED NOT NULL,
+                    `reported_message_id` INT(10) UNSIGNED NULL DEFAULT NULL,
+                    `report_type` ENUM('user', 'message') NOT NULL DEFAULT 'user',
+                    `message_snapshot` TEXT NULL,
+                    `media_url_snapshot` VARCHAR(255) NULL DEFAULT NULL,
+                    `reason` VARCHAR(120) NOT NULL,
+                    `details` VARCHAR(500) NULL DEFAULT NULL,
+                    `status` ENUM('pending', 'dismissed', 'blocked') NOT NULL DEFAULT 'pending',
+                    `reviewed_by` INT(10) UNSIGNED NULL DEFAULT NULL,
+                    `reviewed_at` DATETIME NULL DEFAULT NULL,
+                    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    INDEX `idx_rep_status` (`status`),
+                    INDEX `idx_rep_reported_user` (`reported_user_id`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            } else {
+                $rep_fields = $this->db->list_fields('reports');
+                if (!in_array('media_url_snapshot', $rep_fields)) {
+                    $this->db->query("ALTER TABLE `reports` ADD COLUMN `media_url_snapshot` VARCHAR(255) NULL DEFAULT NULL AFTER `message_snapshot`");
+                }
+            }
+
+            if (!$this->db->table_exists('announcements')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `announcements` (
+                    `id` INT(10) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    `admin_id` INT(10) UNSIGNED NOT NULL,
+                    `title` VARCHAR(150) NOT NULL,
+                    `body` TEXT NOT NULL,
+                    `target_users_count` INT(10) UNSIGNED NOT NULL DEFAULT 0,
+                    `devices_targeted` INT(10) UNSIGNED NOT NULL DEFAULT 0,
+                    `devices_sent` INT(10) UNSIGNED NOT NULL DEFAULT 0,
+                    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    INDEX `idx_ann_created` (`created_at`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            } else {
+                $ann_fields = $this->db->list_fields('announcements');
+                if (!in_array('target_users_count', $ann_fields)) {
+                    $this->db->query("ALTER TABLE `announcements` ADD COLUMN `target_users_count` INT(10) UNSIGNED NOT NULL DEFAULT 0 AFTER `body`");
+                }
+                if (!in_array('devices_targeted', $ann_fields)) {
+                    $this->db->query("ALTER TABLE `announcements` ADD COLUMN `devices_targeted` INT(10) UNSIGNED NOT NULL DEFAULT 0 AFTER `target_users_count`");
+                }
+                if (!in_array('devices_sent', $ann_fields)) {
+                    $this->db->query("ALTER TABLE `announcements` ADD COLUMN `devices_sent` INT(10) UNSIGNED NOT NULL DEFAULT 0 AFTER `devices_targeted`");
+                }
+            }
+
+            // 10. Ensure group_calls tables exist
+            if (!$this->db->table_exists('group_calls')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `group_calls` (
+                    `id` INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                    `group_id` INT(11) NOT NULL,
+                    `initiator_id` INT(11) NOT NULL,
+                    `call_type` ENUM('audio', 'video') NOT NULL DEFAULT 'video',
+                    `status` ENUM('active', 'ended') NOT NULL DEFAULT 'active',
+                    `created_at` DATETIME NOT NULL,
+                    `ended_at` DATETIME NULL DEFAULT NULL,
+                    INDEX `idx_gc_group_status` (`group_id`, `status`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            }
+            if (!$this->db->table_exists('group_call_participants')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `group_call_participants` (
+                    `id` INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                    `group_call_id` INT(11) NOT NULL,
+                    `user_id` INT(11) NOT NULL,
+                    `status` ENUM('ringing', 'joined', 'left', 'declined') NOT NULL DEFAULT 'ringing',
+                    `joined_at` DATETIME NULL DEFAULT NULL,
+                    `left_at` DATETIME NULL DEFAULT NULL,
+                    `updated_at` DATETIME NOT NULL,
+                    UNIQUE KEY `uniq_gc_user` (`group_call_id`, `user_id`),
+                    INDEX `idx_gcp_user_status` (`user_id`, `status`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            }
+            if (!$this->db->table_exists('group_call_signals')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `group_call_signals` (
+                    `id` INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                    `group_call_id` INT(11) NOT NULL,
+                    `sender_id` INT(11) NOT NULL,
+                    `target_user_id` INT(11) NOT NULL,
+                    `type` ENUM('offer', 'answer', 'ice_candidate', 'leave') NOT NULL,
+                    `payload` LONGTEXT NOT NULL,
+                    `created_at` DATETIME NOT NULL,
+                    INDEX `idx_gcs_target` (`group_call_id`, `target_user_id`, `id`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
             }
         } catch (\Throwable $e) {
@@ -3595,6 +4983,9 @@ class Api extends CI_Controller
      */
     private function send_fcm_notification($receiver_id, $title, $body, array $data = [])
     {
+        if (!self::NOTIFICATIONS_ENABLED) {
+            return;
+        }
         try {
             $access_token = $this->get_fcm_access_token();
             if (!$access_token) {
@@ -3625,7 +5016,7 @@ class Api extends CI_Controller
 
             $url = 'https://fcm.googleapis.com/v1/projects/' . self::FCM_PROJECT_ID . '/messages:send';
 
-            $is_call = isset($string_data['type']) && $string_data['type'] === 'incoming_call';
+            $is_call = isset($string_data['type']) && in_array($string_data['type'], ['incoming_call', 'incoming_group_call']);
             $channel_id = $is_call ? 'incoming_calls' : 'chat_messages';
 
             foreach ($tokens as $t) {
@@ -3694,6 +5085,9 @@ class Api extends CI_Controller
      */
     private function broadcast_fcm_notification($exclude_user_id, $title, $body, array $data = [])
     {
+        if (!self::NOTIFICATIONS_ENABLED) {
+            return;
+        }
         try {
             $access_token = $this->get_fcm_access_token();
             if (!$access_token) {
@@ -3724,7 +5118,7 @@ class Api extends CI_Controller
 
             $url = 'https://fcm.googleapis.com/v1/projects/' . self::FCM_PROJECT_ID . '/messages:send';
 
-            $is_call = isset($string_data['type']) && $string_data['type'] === 'incoming_call';
+            $is_call = isset($string_data['type']) && in_array($string_data['type'], ['incoming_call', 'incoming_group_call']);
             $channel_id = $is_call ? 'incoming_calls' : 'chat_messages';
 
             foreach ($tokens as $t) {
@@ -3785,5 +5179,117 @@ class Api extends CI_Controller
         } catch (\Throwable $e) {
             log_message('error', 'FCM Broadcast Exception: ' . $e->getMessage());
         }
+    }
+
+    /**
+     * POST api/report
+     * Allows a mobile app user to report another user or a single message.
+     * Stores only a snapshot of the reported message so private chats stay confidential.
+     */
+    public function report()
+    {
+        $user = $this->authenticate();
+        $reporter_id = (int)$user['id'];
+
+        $report_type      = strtolower(trim((string)$this->get_input('report_type', 'user')));
+        $reported_user_id = (int)$this->get_input('reported_user_id', 0);
+        $message_id       = (int)$this->get_input('message_id', 0);
+        $reason           = trim((string)$this->get_input('reason', ''));
+        $details          = trim((string)$this->get_input('details', ''));
+
+        if (!in_array($report_type, ['user', 'message'], true)) {
+            $report_type = 'user';
+        }
+
+        if ($reason === '') {
+            $this->response(false, 'Please select a reason for this report.', null, 422);
+        }
+
+        $message_snapshot   = null;
+        $media_url_snapshot = null;
+        $reported_msg_val   = null;
+
+        if ($report_type === 'message') {
+            if ($message_id <= 0) {
+                $this->response(false, 'Message ID is required to report a message.', null, 422);
+            }
+
+            $msg = $this->db->where('id', $message_id)->get('messages')->row_array();
+            if (!$msg || (int)($msg['is_deleted'] ?? 0) === 1) {
+                $this->response(false, 'Message not found or already deleted.', null, 404);
+            }
+
+            // Confirm reporter participates in this 1-to-1 chat or group
+            $has_access = false;
+            if (!empty($msg['group_id'])) {
+                $gm = $this->db->where('group_id', (int)$msg['group_id'])
+                    ->where('user_id', $reporter_id)
+                    ->where('status', 'active')
+                    ->get('group_members')
+                    ->row_array();
+                $has_access = !empty($gm);
+            } else {
+                $has_access = ((int)$msg['sender_id'] === $reporter_id || (int)$msg['receiver_id'] === $reporter_id);
+            }
+
+            if (!$has_access) {
+                $this->response(false, 'You do not have permission to report this message.', null, 403);
+            }
+
+            $reported_user_id = (int)$msg['sender_id'];
+            $reported_msg_val = $message_id;
+
+            $mType = $msg['message_type'] ?? 'text';
+            $mText = trim((string)($msg['message_text'] ?? ''));
+            if ($mType === 'image') {
+                $message_snapshot = $mText !== '' ? '[Image] ' . $mText : '[Image message]';
+            } elseif ($mType === 'video') {
+                $message_snapshot = $mText !== '' ? '[Video] ' . $mText : '[Video message]';
+            } else {
+                $message_snapshot = $mText !== '' ? $mText : '[Message]';
+            }
+            $message_snapshot = substr($message_snapshot, 0, 1500);
+
+            if (!empty($msg['media_url'])) {
+                $media_url_snapshot = preg_match('/^https?:\/\//i', $msg['media_url'])
+                    ? $msg['media_url']
+                    : base_url($msg['media_url']);
+            }
+        }
+
+        if ($reported_user_id <= 0) {
+            $this->response(false, 'Reported user ID is required.', null, 422);
+        }
+
+        if ($reported_user_id === $reporter_id) {
+            $this->response(false, 'You cannot report yourself.', null, 422);
+        }
+
+        $target = $this->db->where('id', $reported_user_id)
+            ->where('role', 0)
+            ->get('users')
+            ->row_array();
+        if (!$target) {
+            $this->response(false, 'Reported user not found.', null, 404);
+        }
+
+        $this->db->insert('reports', [
+            'reporter_id'         => $reporter_id,
+            'reported_user_id'    => $reported_user_id,
+            'reported_message_id' => $reported_msg_val,
+            'report_type'         => $report_type,
+            'message_snapshot'    => $message_snapshot,
+            'media_url_snapshot'  => $media_url_snapshot,
+            'reason'              => substr($reason, 0, 120),
+            'details'             => $details !== '' ? substr($details, 0, 500) : null,
+            'status'              => 'pending',
+            'created_at'          => date('Y-m-d H:i:s'),
+        ]);
+
+        $report_id = (int)$this->db->insert_id();
+
+        $this->response(true, 'Report submitted successfully. Our moderators will review it.', [
+            'report_id' => $report_id,
+        ], 201);
     }
 }

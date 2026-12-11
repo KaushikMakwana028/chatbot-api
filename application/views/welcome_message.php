@@ -1,907 +1,586 @@
 <?php
 defined('BASEPATH') or exit('No direct script access allowed');
-// The Welcome controller does not load the URL helper, so load it here.
 if (!function_exists('base_url')) {
-	$CI = &get_instance();
-	$CI->load->helper('url');
+    $CI = &get_instance();
+    $CI->load->helper('url');
 }
 ?>
 <!DOCTYPE html>
-<html lang="en">
-
+<html lang="en" data-theme="light">
 <head>
-	<meta charset="utf-8">
-	<meta name="viewport" content="width=device-width, initial-scale=1">
-	<meta name="theme-color" content="#0b6b38">
-	<title>ChatApp – Simple one-to-one chat with instant push notifications</title>
-	<meta name="description" content="ChatApp is a WhatsApp-style messenger for small groups of testers: text, photos, short videos and push notifications.">
-	<style>
-		:root {
-			--ink: #0d2f2a;
-			--muted: #4f6b66;
-			--paper: #f2f6f3;
-			--card: #ffffff;
-			--line: #d5e2dc;
-			--green: #128c4a;
-			--green-dark: #0b6b38;
-			--bubble-out: #d9f5c9;
-			--bubble-in: #ffffff;
-			--chat-bg: #e7efe9;
-			--amber: #f5a524;
-		}
-
-		@media (prefers-color-scheme: dark) {
-			:root {
-				--ink: #e6f2ee;
-				--muted: #9bb5ae;
-				--paper: #0e1b18;
-				--card: #142622;
-				--line: #24403a;
-				--green: #2fbf71;
-				--green-dark: #1f9a58;
-				--bubble-out: #14503a;
-				--bubble-in: #1b302b;
-				--chat-bg: #0f201c;
-			}
-		}
-
-		* {
-			box-sizing: border-box;
-			margin: 0;
-			padding: 0
-		}
-
-		html {
-			scroll-behavior: smooth
-		}
-
-		body {
-			font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
-			background: var(--paper);
-			color: var(--ink);
-			line-height: 1.6;
-			-webkit-font-smoothing: antialiased;
-		}
-
-		a {
-			color: inherit
-		}
-
-		:focus-visible {
-			outline: 3px solid var(--amber);
-			outline-offset: 3px;
-			border-radius: 6px
-		}
-
-		.wrap {
-			max-width: 1080px;
-			margin: 0 auto;
-			padding: 0 24px
-		}
-
-		/* top bar */
-		.top {
-			display: flex;
-			align-items: center;
-			justify-content: space-between;
-			padding: 20px 0
-		}
-
-		.brand {
-			display: flex;
-			align-items: center;
-			gap: 10px;
-			font-weight: 700;
-			font-size: 1.1rem;
-			text-decoration: none
-		}
-
-		.logo {
-			width: 34px;
-			height: 34px;
-			border-radius: 10px;
-			background: var(--green);
-			display: grid;
-			place-items: center
-		}
-
-		.top nav a {
-			margin-left: 22px;
-			text-decoration: none;
-			color: var(--muted);
-			font-size: .95rem
-		}
-
-		.top nav a:hover {
-			color: var(--ink)
-		}
-
-		/* hero */
-		.hero {
-			display: grid;
-			grid-template-columns: 1.1fr .9fr;
-			gap: 48px;
-			align-items: center;
-			padding: 48px 0 72px
-		}
-
-		h1 {
-			font-size: clamp(2.3rem, 5.4vw, 3.9rem);
-			line-height: 1.05;
-			letter-spacing: -.035em;
-			font-weight: 800;
-			max-width: 13ch;
-		}
-
-		.lead {
-			margin-top: 22px;
-			font-size: 1.15rem;
-			color: var(--muted);
-			max-width: 46ch
-		}
-
-		.actions {
-			margin-top: 32px;
-			display: flex;
-			flex-wrap: wrap;
-			gap: 14px;
-			align-items: center
-		}
-
-		.btn {
-			display: inline-flex;
-			align-items: center;
-			gap: 10px;
-			padding: 14px 22px;
-			border-radius: 14px;
-			font-weight: 650;
-			text-decoration: none;
-			font-size: 1rem;
-			border: 2px solid transparent;
-			transition: transform .15s ease, background .15s ease;
-		}
-
-		.btn.primary {
-			background: var(--green);
-			color: #fff
-		}
-
-		.btn.primary:hover {
-			background: var(--green-dark);
-			transform: translateY(-1px)
-		}
-
-		.btn.ghost {
-			border-color: var(--line);
-			color: var(--ink)
-		}
-
-		.btn.ghost:hover {
-			border-color: var(--green)
-		}
-
-		.hint {
-			margin-top: 14px;
-			font-size: .88rem;
-			color: var(--muted)
-		}
-
-		/* phone */
-		.stage {
-			display: flex;
-			justify-content: center
-		}
-
-		.phone {
-			position: relative;
-			width: min(330px, 100%);
-			aspect-ratio: 9/18.5;
-			border-radius: 38px;
-			background: #101a18;
-			padding: 10px;
-			box-shadow: 0 30px 60px -25px rgba(8, 40, 30, .55);
-		}
-
-		.screen {
-			height: 100%;
-			border-radius: 29px;
-			overflow: hidden;
-			background: var(--chat-bg);
-			display: flex;
-			flex-direction: column;
-			position: relative
-		}
-
-		.bar {
-			background: var(--green-dark);
-			color: #fff;
-			padding: 26px 16px 12px;
-			display: flex;
-			align-items: center;
-			gap: 10px
-		}
-
-		.avatar {
-			width: 36px;
-			height: 36px;
-			border-radius: 50%;
-			background: #bfe8d1;
-			color: #0b4a28;
-			display: grid;
-			place-items: center;
-			font-weight: 700
-		}
-
-		.bar b {
-			display: block;
-			font-size: .95rem;
-			line-height: 1.2
-		}
-
-		.bar small {
-			font-size: .74rem;
-			opacity: .85
-		}
-
-		.msgs {
-			flex: 1;
-			padding: 14px 12px;
-			display: flex;
-			flex-direction: column;
-			gap: 8px;
-			overflow: hidden
-		}
-
-		.m {
-			max-width: 78%;
-			padding: 8px 11px;
-			border-radius: 12px;
-			font-size: .86rem;
-			line-height: 1.4;
-			position: relative;
-			color: #13251f
-		}
-
-		.m.in {
-			background: var(--bubble-in);
-			align-self: flex-start;
-			border-top-left-radius: 3px
-		}
-
-		.m.out {
-			background: var(--bubble-out);
-			align-self: flex-end;
-			border-top-right-radius: 3px
-		}
-
-		@media (prefers-color-scheme: dark) {
-			.m {
-				color: #e6f2ee
-			}
-		}
-
-		.m time {
-			display: flex;
-			justify-content: flex-end;
-			align-items: center;
-			gap: 3px;
-			font-size: .66rem;
-			opacity: .65;
-			margin-top: 2px
-		}
-
-		.photo {
-			width: 170px;
-			height: 96px;
-			border-radius: 8px;
-			margin-bottom: 5px;
-			background: linear-gradient(160deg, #7cc9a2 0%, #3b9b78 45%, #1d5f55 100%);
-			position: relative;
-			overflow: hidden
-		}
-
-		.photo::after {
-			content: "";
-			position: absolute;
-			left: -10%;
-			bottom: -30%;
-			width: 70%;
-			height: 90%;
-			border-radius: 50%;
-			background: #e9f7ee;
-			opacity: .28
-		}
-
-		.photo::before {
-			content: "";
-			position: absolute;
-			right: 16px;
-			top: 14px;
-			width: 20px;
-			height: 20px;
-			border-radius: 50%;
-			background: #ffe9a8
-		}
-
-		.input {
-			margin: 8px;
-			border-radius: 22px;
-			background: var(--card);
-			padding: 9px 14px;
-			font-size: .82rem;
-			color: var(--muted)
-		}
-
-		.push {
-			position: absolute;
-			left: 10px;
-			right: 10px;
-			top: 10px;
-			background: var(--card);
-			color: var(--ink);
-			border-radius: 16px;
-			padding: 10px 12px;
-			display: flex;
-			gap: 10px;
-			align-items: center;
-			box-shadow: 0 12px 30px -8px rgba(0, 0, 0, .4);
-			transform: translateY(-130%);
-			animation: drop .6s cubic-bezier(.2, .9, .3, 1.2) 1.4s forwards;
-		}
-
-		.push .logo {
-			width: 28px;
-			height: 28px;
-			border-radius: 8px;
-			flex: none
-		}
-
-		.push b {
-			font-size: .8rem;
-			display: block;
-			line-height: 1.2
-		}
-
-		.push span {
-			font-size: .76rem;
-			color: var(--muted)
-		}
-
-		@keyframes drop {
-			to {
-				transform: translateY(0)
-			}
-		}
-
-		@media (prefers-reduced-motion: reduce) {
-			.push {
-				animation: none;
-				transform: none
-			}
-		}
-
-		/* features */
-		section {
-			padding: 64px 0;
-			border-top: 1px solid var(--line)
-		}
-
-		h2 {
-			font-size: clamp(1.6rem, 3vw, 2.1rem);
-			letter-spacing: -.02em;
-			line-height: 1.15;
-			max-width: 22ch
-		}
-
-		.feats {
-			margin-top: 34px;
-			display: grid;
-			grid-template-columns: repeat(3, 1fr);
-			gap: 0
-		}
-
-		.feat {
-			padding: 0 28px 0 0
-		}
-
-		.feat+.feat {
-			padding-left: 28px;
-			border-left: 1px solid var(--line)
-		}
-
-		.feat h3 {
-			font-size: 1.1rem;
-			margin-bottom: 8px
-		}
-
-		.feat p {
-			color: var(--muted);
-			font-size: .98rem
-		}
-
-		.feat ul {
-			margin-top: 12px;
-			list-style: none;
-			color: var(--muted);
-			font-size: .93rem
-		}
-
-		.feat li {
-			padding: 3px 0 3px 18px;
-			position: relative
-		}
-
-		.feat li::before {
-			content: "";
-			position: absolute;
-			left: 0;
-			top: .85em;
-			width: 7px;
-			height: 7px;
-			border-radius: 50%;
-			background: var(--green)
-		}
-
-		/* steps */
-		.steps {
-			margin-top: 30px;
-			display: grid;
-			gap: 18px;
-			max-width: 680px;
-			counter-reset: s
-		}
-
-		.steps li {
-			list-style: none;
-			display: flex;
-			gap: 16px;
-			align-items: flex-start;
-			counter-increment: s
-		}
-
-		.steps li::before {
-			content: counter(s);
-			flex: none;
-			width: 32px;
-			height: 32px;
-			border-radius: 50%;
-			background: var(--green);
-			color: #fff;
-			display: grid;
-			place-items: center;
-			font-weight: 700;
-			font-size: .9rem
-		}
-
-		.steps b {
-			display: block
-		}
-
-		.steps span {
-			color: var(--muted);
-			font-size: .96rem
-		}
-
-		/* api */
-		.base {
-			margin-top: 22px;
-			display: inline-block;
-			padding: 10px 14px;
-			border-radius: 10px;
-			background: var(--card);
-			border: 1px solid var(--line);
-			font-family: Consolas, "Cascadia Mono", monospace;
-			font-size: .92rem;
-			word-break: break-all
-		}
-
-		.tbl {
-			margin-top: 26px;
-			width: 100%;
-			border-collapse: collapse;
-			font-size: .93rem
-		}
-
-		.tbl th,
-		.tbl td {
-			text-align: left;
-			padding: 10px 12px;
-			border-bottom: 1px solid var(--line);
-			vertical-align: top
-		}
-
-		.tbl th {
-			font-weight: 650;
-			color: var(--muted);
-			font-size: .85rem
-		}
-
-		.tbl code {
-			font-family: Consolas, "Cascadia Mono", monospace;
-			font-size: .88rem
-		}
-
-		.v {
-			display: inline-block;
-			min-width: 46px;
-			text-align: center;
-			border-radius: 6px;
-			padding: 1px 8px;
-			font-size: .76rem;
-			font-weight: 700;
-			color: #fff
-		}
-
-		.v.get {
-			background: #2f7fd1
-		}
-
-		.v.post {
-			background: var(--green-dark)
-		}
-
-		.tw {
-			overflow-x: auto
-		}
-
-		footer {
-			padding: 34px 0 46px;
-			border-top: 1px solid var(--line);
-			color: var(--muted);
-			font-size: .9rem;
-			display: flex;
-			flex-wrap: wrap;
-			gap: 8px 24px;
-			justify-content: space-between
-		}
-
-		@media (max-width:860px) {
-			.hero {
-				grid-template-columns: 1fr;
-				gap: 36px;
-				padding: 16px 0 48px
-			}
-
-			.stage {
-				order: -1
-			}
-
-			h1 {
-				max-width: none
-			}
-
-			.lead {
-				max-width: none
-			}
-
-			.feats {
-				grid-template-columns: 1fr;
-				gap: 32px
-			}
-
-			.feat,
-			.feat+.feat {
-				padding: 0;
-				border-left: 0
-			}
-
-			.feat+.feat {
-				padding-top: 32px;
-				border-top: 1px solid var(--line)
-			}
-
-			section {
-				padding: 48px 0
-			}
-		}
-
-		@media (max-width:640px) {
-			.wrap {
-				padding: 0 18px
-			}
-
-			.top {
-				padding: 14px 0
-			}
-
-			.top nav a {
-				margin-left: 16px
-			}
-
-			.top nav a:first-child {
-				display: none
-			}
-
-			.phone {
-				width: min(290px, 100%);
-				border-radius: 34px
-			}
-
-			.screen {
-				border-radius: 25px
-			}
-
-			.actions {
-				flex-direction: column;
-				align-items: stretch;
-				gap: 12px
-			}
-
-			.btn {
-				justify-content: center;
-				padding: 16px 22px;
-				min-height: 52px
-			}
-
-			.hint {
-				text-align: center
-			}
-
-			.steps li {
-				gap: 14px
-			}
-
-			/* API table becomes a simple list on small screens */
-			.tbl thead {
-				display: none
-			}
-
-			.tbl,
-			.tbl tbody {
-				display: block
-			}
-
-			.tbl tr {
-				display: grid;
-				grid-template-columns: auto 1fr;
-				gap: 4px 12px;
-				align-items: center;
-				padding: 14px 0;
-				border-bottom: 1px solid var(--line)
-			}
-
-			.tbl td {
-				border: 0;
-				padding: 0
-			}
-
-			.tbl td:nth-child(3) {
-				grid-column: 1 / -1;
-				color: var(--muted)
-			}
-
-			.base {
-				display: block;
-				font-size: .84rem
-			}
-
-			footer {
-				flex-direction: column;
-				padding-bottom: 36px
-			}
-		}
-
-		@media (max-width:360px) {
-			h1 {
-				font-size: 2rem
-			}
-
-			.phone {
-				width: 260px
-			}
-		}
-	</style>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#4F46E5">
+    <title>ChatApp · Real-time Messaging, Groups &amp; HD Calls</title>
+    <meta name="description" content="ChatApp connects friends securely with username discovery, connection requests, 1-to-1 &amp; group messaging, HD audio/video WebRTC calls, and instant push notifications.">
+
+    <script>
+        try {
+            var saved = localStorage.getItem('ca-landing-theme');
+            var t = saved || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+            document.documentElement.dataset.theme = t;
+            document.documentElement.setAttribute('data-theme', t);
+        } catch (e) {}
+    </script>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+
+    <style>
+        :root {
+            --font: 'Poppins', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+            --brand: #4F46E5;
+            --brand-hi: #6366F1;
+            --brand-lo: #3730A3;
+            --violet: #7C3AED;
+            --btn: linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%);
+            --bg: #F5F7FF;
+            --card: #FFFFFF;
+            --soft: #F1F5F9;
+            --tint: #EEF2FF;
+            --ink: #0F172A;
+            --mut: #64748B;
+            --line: #E2E8F0;
+            --shadow: 0 20px 50px -18px rgba(79, 70, 229, 0.25);
+        }
+
+        [data-theme="dark"] {
+            --brand: #6366F1;
+            --brand-hi: #818CF8;
+            --btn: linear-gradient(135deg, #6366F1 0%, #7C3AED 100%);
+            --bg: #000000;
+            --card: #0B0D14;
+            --soft: #131624;
+            --tint: rgba(99, 102, 241, 0.16);
+            --ink: #F8FAFC;
+            --mut: #94A3B8;
+            --line: #1E2235;
+            --shadow: 0 24px 60px -18px rgba(79, 70, 229, 0.35);
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        html { scroll-behavior: smooth; overflow-x: clip; }
+        body {
+            font-family: var(--font);
+            background: var(--bg);
+            color: var(--ink);
+            line-height: 1.6;
+            overflow-x: clip;
+            transition: background .25s ease, color .25s ease;
+        }
+        a { color: inherit; text-decoration: none; }
+
+        .aura {
+            position: fixed;
+            top: -180px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 820px;
+            height: 460px;
+            background: radial-gradient(circle, rgba(99, 102, 241, 0.18) 0%, rgba(124, 58, 237, 0.08) 45%, transparent 72%);
+            pointer-events: none;
+            z-index: 0;
+        }
+
+        .wrap {
+            position: relative;
+            z-index: 1;
+            max-width: 1120px;
+            margin: 0 auto;
+            padding: 0 22px;
+        }
+
+        /* ── Top Sticky Glass Header ── */
+        .nav-wrap {
+            position: sticky;
+            top: 14px;
+            z-index: 50;
+            margin-top: 14px;
+            background: color-mix(in srgb, var(--card) 86%, transparent);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border: 1px solid var(--line);
+            border-radius: 20px;
+            padding: 10px 18px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 14px;
+            box-shadow: 0 8px 24px -12px rgba(15, 23, 42, .12);
+        }
+
+        .brand { display: flex; align-items: center; gap: 11px; font-weight: 700; font-size: 1.08rem; letter-spacing: -.02em; }
+        .brand-logo {
+            width: 38px;
+            height: 38px;
+            border-radius: 12px;
+            background: var(--btn);
+            display: grid;
+            place-items: center;
+            color: #fff;
+            font-size: 18px;
+            box-shadow: 0 8px 18px -6px rgba(79, 70, 229, .65);
+        }
+        .brand small { display: block; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .09em; color: var(--mut); line-height: 1; }
+
+        .nav-links { display: flex; align-items: center; gap: 22px; font-size: .88rem; font-weight: 500; color: var(--mut); }
+        .nav-links a:hover { color: var(--brand); }
+        .nav-actions { display: flex; align-items: center; gap: 8px; }
+
+        .icon-btn {
+            width: 38px;
+            height: 38px;
+            border-radius: 12px;
+            border: 1px solid var(--line);
+            background: var(--soft);
+            color: var(--ink);
+            display: grid;
+            place-items: center;
+            cursor: pointer;
+            transition: .18s;
+        }
+        .icon-btn:hover { border-color: var(--brand); color: var(--brand); }
+
+        /* ── Hero ── */
+        .hero {
+            display: grid;
+            grid-template-columns: 1.12fr .88fr;
+            gap: 44px;
+            align-items: center;
+            padding: 54px 0 68px;
+        }
+
+        .hero-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            background: var(--tint);
+            color: var(--brand);
+            border: 1px solid color-mix(in srgb, var(--brand) 25%, transparent);
+            border-radius: 999px;
+            padding: 6px 14px;
+            font-size: 12px;
+            font-weight: 600;
+            margin-bottom: 18px;
+        }
+
+        h1 {
+            font-size: clamp(2.15rem, 4.8vw, 3.6rem);
+            line-height: 1.08;
+            letter-spacing: -.03em;
+            font-weight: 800;
+        }
+        .grad-text {
+            background: var(--btn);
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+        }
+
+        .lead {
+            margin-top: 18px;
+            font-size: 1.04rem;
+            color: var(--mut);
+            max-width: 48ch;
+        }
+
+        .actions { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+
+        .btn-main {
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            background: var(--btn);
+            color: #fff;
+            padding: 13px 22px;
+            border-radius: 15px;
+            font-weight: 600;
+            font-size: .95rem;
+            box-shadow: 0 12px 26px -8px rgba(79, 70, 229, .65);
+            transition: transform .18s, box-shadow .18s;
+        }
+        .btn-main:hover { transform: translateY(-2px); box-shadow: 0 16px 30px -8px rgba(79, 70, 229, .78); }
+
+        .btn-sec {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            background: var(--card);
+            border: 1px solid var(--line);
+            color: var(--ink);
+            padding: 13px 20px;
+            border-radius: 15px;
+            font-weight: 600;
+            font-size: .95rem;
+            transition: .18s;
+        }
+        .btn-sec:hover { border-color: var(--brand); color: var(--brand); }
+
+        .hero-metrics {
+            margin-top: 28px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 22px;
+            font-size: .84rem;
+            color: var(--mut);
+        }
+        .hero-metrics b { display: block; font-size: 1.05rem; color: var(--ink); }
+
+        /* ── Phone Mockup Stage ── */
+        .stage { display: flex; justify-content: center; }
+        .phone {
+            width: min(325px, 100%);
+            border-radius: 40px;
+            background: #0F172A;
+            padding: 11px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            box-shadow: var(--shadow);
+        }
+        .screen {
+            border-radius: 30px;
+            overflow: hidden;
+            background: #0B0D14;
+            color: #F8FAFC;
+            display: flex;
+            flex-direction: column;
+        }
+        .ph-top {
+            background: linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%);
+            padding: 20px 15px 13px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .ph-user { display: flex; align-items: center; gap: 10px; }
+        .ph-av { width: 34px; height: 34px; border-radius: 50%; background: rgba(255,255,255,.22); display: grid; place-items: center; font-weight: 700; font-size: 13px; }
+        .ph-user b { display: block; font-size: 13.5px; line-height: 1.15; }
+        .ph-user small { font-size: 10.5px; opacity: .88; }
+        .ph-call-icons { display: flex; gap: 10px; font-size: 15px; opacity: .95; }
+
+        .ph-body { padding: 14px 12px; display: flex; flex-direction: column; gap: 9px; background: #000000; min-height: 295px; }
+        .bub { max-width: 80%; padding: 9px 12px; border-radius: 15px; font-size: 12px; line-height: 1.4; }
+        .bub.in { background: #131624; border: 1px solid #1E2235; align-self: flex-start; border-bottom-left-radius: 5px; }
+        .bub.out { background: linear-gradient(135deg, #4F46E5 0%, #6366F1 100%); align-self: flex-end; border-bottom-right-radius: 5px; }
+        .bub time { display: block; font-size: 9.5px; opacity: .7; margin-top: 3px; text-align: right; }
+
+        .call-chip {
+            margin-top: auto;
+            background: #131624;
+            border: 1px solid rgba(99, 102, 241, 0.35);
+            border-radius: 16px;
+            padding: 10px 12px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        .call-chip-ico {
+            width: 34px;
+            height: 34px;
+            border-radius: 10px;
+            background: rgba(99, 102, 241, 0.22);
+            color: #818CF8;
+            display: grid;
+            place-items: center;
+            font-size: 15px;
+        }
+        .call-chip b { display: block; font-size: 11.5px; }
+        .call-chip small { font-size: 10px; color: #94A3B8; }
+        .ph-bar { background: #0B0D14; border-top: 1px solid #1E2235; padding: 10px 12px; display: flex; align-items: center; gap: 8px; }
+        .ph-input { flex: 1; background: #131624; border-radius: 99px; padding: 7px 12px; font-size: 11.5px; color: #94A3B8; }
+        .ph-send { width: 30px; height: 30px; border-radius: 50%; background: var(--btn); display: grid; place-items: center; font-size: 12px; }
+
+        /* ── Bento Feature Section ── */
+        section { padding: 48px 0; }
+        .sec-head { text-align: center; max-width: 620px; margin: 0 auto 32px; }
+        .sec-head small { color: var(--brand); font-weight: 700; text-transform: uppercase; letter-spacing: .1em; font-size: 11px; }
+        .sec-head h2 { font-size: clamp(1.5rem, 3.2vw, 2.2rem); font-weight: 700; margin: 6px 0 8px; letter-spacing: -.02em; }
+        .sec-head p { color: var(--mut); font-size: .95rem; }
+
+        .bento { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+        .bcard {
+            background: var(--card);
+            border: 1px solid var(--line);
+            border-radius: 22px;
+            padding: 22px;
+            transition: transform .2s, border-color .2s;
+        }
+        .bcard:hover { transform: translateY(-3px); border-color: var(--brand); }
+        .b-ico {
+            width: 44px;
+            height: 44px;
+            border-radius: 14px;
+            background: var(--tint);
+            color: var(--brand);
+            display: grid;
+            place-items: center;
+            font-size: 20px;
+            margin-bottom: 14px;
+        }
+        .bcard h3 { font-size: 1.02rem; font-weight: 700; margin-bottom: 6px; }
+        .bcard p { font-size: .88rem; color: var(--mut); }
+
+        /* ── Steps ── */
+        .steps-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+        .step-card {
+            background: var(--card);
+            border: 1px solid var(--line);
+            border-radius: 20px;
+            padding: 20px;
+        }
+        .step-num {
+            width: 32px;
+            height: 32px;
+            border-radius: 10px;
+            background: var(--btn);
+            color: #fff;
+            font-weight: 700;
+            font-size: 14px;
+            display: grid;
+            place-items: center;
+            margin-bottom: 12px;
+        }
+        .step-card h4 { font-size: .96rem; font-weight: 700; margin-bottom: 4px; }
+        .step-card p { font-size: .85rem; color: var(--mut); }
+
+        footer {
+            border-top: 1px solid var(--line);
+            padding: 24px 0 36px;
+            margin-top: 28px;
+            display: flex;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 10px;
+            font-size: .84rem;
+            color: var(--mut);
+        }
+
+        @media (max-width: 900px) {
+            .hero { grid-template-columns: 1fr; padding: 34px 0 42px; text-align: center; }
+            .lead { margin-left: auto; margin-right: auto; }
+            .actions, .hero-metrics { justify-content: center; }
+            .bento, .steps-grid { grid-template-columns: 1fr; }
+            .nav-links { display: none; }
+        }
+    </style>
 </head>
-
 <body>
-	<div class="wrap">
-		<header class="top">
-			<a class="brand" href="<?php echo base_url(); ?>">
-				<span class="logo" aria-hidden="true">
-					<svg width="20" height="20" viewBox="0 0 24 24" fill="#fff">
-						<path d="M12 3C6.9 3 3 6.6 3 11.2c0 2.2 1 4.2 2.6 5.6L5 21l4.1-1.9c.9.2 1.9.4 2.9.4 5.1 0 9-3.600 9-8.300S17.100 3 12 3z" />
-					</svg>
-				</span>
-				ChatApp
-			</a>
-			<nav>
-				<a href="#features">Features</a>
-				<a href="#start">Get started</a>
-				<a href="#api">API</a>
-			</nav>
-		</header>
+    <div class="aura"></div>
 
-		<main>
-			<div class="hero">
-				<div>
-					<h1>Chat with your friends. Get notified instantly.</h1>
-					<p class="lead">A simple one-to-one messenger for small groups. Send texts, photos and short videos, and see when your message is delivered and read.</p>
-					<div class="actions">
-						<a class="btn primary" href="<?php echo base_url('downloads/chatapp.apk'); ?>" download>
-							<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-								<path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14" />
-							</svg>
-							Download for Android
-						</a>
-						<a class="btn ghost" href="#start">How to install</a>
-					</div>
-					<p class="hint">Android 7.0 or newer. Free to use during testing.</p>
-				</div>
+    <div class="wrap">
+        <header class="nav-wrap">
+            <a class="brand" href="<?= base_url(); ?>">
+                <span class="brand-logo"><i class="bi bi-chat-dots-fill"></i></span>
+                <span>
+                    ChatApp
+                    <small>Secure Messenger</small>
+                </span>
+            </a>
 
-				<div class="stage" aria-hidden="true">
-					<div class="phone">
-						<div class="screen">
-							<div class="bar">
-								<div class="avatar">A</div>
-								<div><b>Aarav</b><small>online</small></div>
-							</div>
-							<div class="msgs">
-								<div class="m in">Did the notification reach your phone?<time>10:41</time></div>
-								<div class="m out">Yes! It popped up right away.<time>10:41
-										<svg width="16" height="10" viewBox="0 0 16 10" fill="none" stroke="#2a9de0" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-											<path d="M1 5.500l2.500 2.500L9 2M6 7.500l.5.500L12 2" />
-										</svg></time></div>
-								<div class="m in">
-									<div class="photo"></div>Look at this view<time>10:42</time>
-								</div>
-								<div class="m out">Wow, send more!<time>10:42
-										<svg width="16" height="10" viewBox="0 0 16 10" fill="none" stroke="#2a9de0" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-											<path d="M1 5.500l2.500 2.500L9 2M6 7.500l.5.500L12 2" />
-										</svg></time></div>
-							</div>
-							<div class="input">Type a message</div>
-							<div class="push">
-								<span class="logo"><svg width="16" height="16" viewBox="0 0 24 24" fill="#fff">
-										<path d="M12 3C6.9 3 3 6.600 3 11.200c0 2.200 1 4.200 2.600 5.600L5 21l4.100-1.900c.9.200 1.900.400 2.900.400 5.100 0 9-3.600 9-8.300S17.100 3 12 3z" />
-									</svg></span>
-								<div><b>Riya</b><span>Sent you a photo</span></div>
-							</div>
-						</div>
-					</div>
-				</div>
-			</div>
-		</main>
+            <nav class="nav-links" aria-label="Main">
+                <a href="#features">Features</a>
+                <a href="#start">Get Started</a>
+            </nav>
 
-		<section id="features">
-			<h2>Everything you need for a quick conversation</h2>
-			<div class="feats">
-				<div class="feat">
-					<h3>Share what you see</h3>
-					<p>Send messages, photos and short videos in a private chat with one person.</p>
-					<ul>
-						<li>Photos and videos up to 2 MB</li>
-						<li>Add a caption to any media</li>
-					</ul>
-				</div>
-				<div class="feat">
-					<h3>Know it arrived</h3>
-					<p>Ticks show when your message is sent, delivered and read. See who is online and when they were last seen.</p>
-				</div>
-				<div class="feat">
-					<h3>Never miss a message</h3>
-					<p>Push notifications reach your phone even when the app is closed, and tapping one opens the right chat.</p>
-					<ul>
-						<li>Alerts when a new person joins</li>
-						<li>Works on all your signed-in devices</li>
-					</ul>
-				</div>
-			</div>
-		</section>
+            <div class="nav-actions">
+                <button type="button" class="icon-btn" id="themeBtn" title="Toggle Dark Mode" aria-label="Toggle Dark Mode">
+                    <i class="bi bi-moon"></i>
+                </button>
+            </div>
+        </header>
 
-		<section id="start">
-			<h2>Start chatting in three steps</h2>
-			<ol class="steps">
-				<li>
-					<div><b>Download the app</b><span>Tap Download for Android above. If your phone asks, allow installs from this source.</span></div>
-				</li>
-				<li>
-					<div><b>Create your account</b><span>Sign up with your email or mobile number and a password.</span></div>
-				</li>
-				<li>
-					<div><b>Allow notifications</b><span>Say yes when asked, so new messages reach you right away.</span></div>
-				</li>
-			</ol>
-		</section>
+        <main>
+            <div class="hero">
+                <div>
+                    <div class="hero-badge">
+                        <i class="bi bi-stars"></i>
+                        <span>Private · Real-Time · WebRTC Powered</span>
+                    </div>
+                    <h1>Connect privately. <span class="grad-text">Chat &amp; Call</span> without limits.</h1>
+                    <p class="lead">
+                        Discover people by <strong>@username</strong>, approve connection requests before chatting, send media in 1-to-1 and group chats, and jump into HD WebRTC audio or video calls.
+                    </p>
 
-		<section id="api">
-			<h2>For developers: API endpoints</h2>
-			<p class="lead" style="font-size:1rem;margin-top:14px">Every endpoint returns JSON. Except register, login and forgot password, send your token in the Authorization header as <code>Bearer &lt;token&gt;</code>.</p>
-			<div class="base"><?php echo base_url('api/'); ?></div>
-			<div class="tw">
-				<table class="tbl">
-					<thead>
-						<tr>
-							<th>Method</th>
-							<th>Endpoint</th>
-							<th>What it does</th>
-						</tr>
-					</thead>
-					<tbody>
-						<tr>
-							<td><span class="v post">POST</span></td>
-							<td><code>register</code></td>
-							<td>Create an account and get a token</td>
-						</tr>
-						<tr>
-							<td><span class="v post">POST</span></td>
-							<td><code>login</code></td>
-							<td>Sign in with email or mobile</td>
-						</tr>
-						<tr>
-							<td><span class="v post">POST</span></td>
-							<td><code>logout</code></td>
-							<td>Sign out and remove this device's token</td>
-						</tr>
-						<tr>
-							<td><span class="v get">GET</span></td>
-							<td><code>profile</code></td>
-							<td>Get your profile</td>
-						</tr>
-						<tr>
-							<td><span class="v post">POST</span></td>
-							<td><code>update_profile</code></td>
-							<td>Change name, about, email, mobile or password</td>
-						</tr>
-						<tr>
-							<td><span class="v post">POST</span></td>
-							<td><code>update_profile_image</code></td>
-							<td>Upload a profile photo</td>
-						</tr>
-						<tr>
-							<td><span class="v post">POST</span></td>
-							<td><code>save_token</code></td>
-							<td>Register the phone for push notifications</td>
-						</tr>
-						<tr>
-							<td><span class="v get">GET</span></td>
-							<td><code>users</code></td>
-							<td>List people you can chat with</td>
-						</tr>
-						<tr>
-							<td><span class="v get">GET</span></td>
-							<td><code>conversations</code></td>
-							<td>Chat list with last message and unread count</td>
-						</tr>
-						<tr>
-							<td><span class="v get">GET</span></td>
-							<td><code>messages</code></td>
-							<td>Load a chat, or only new messages with after_id</td>
-						</tr>
-						<tr>
-							<td><span class="v post">POST</span></td>
-							<td><code>send_message</code></td>
-							<td>Send a text message</td>
-						</tr>
-						<tr>
-							<td><span class="v post">POST</span></td>
-							<td><code>send_media</code></td>
-							<td>Send a photo or video (2 MB max)</td>
-						</tr>
-						<tr>
-							<td><span class="v post">POST</span></td>
-							<td><code>mark_read</code></td>
-							<td>Mark a chat as read</td>
-						</tr>
-						<tr>
-							<td><span class="v post">POST</span></td>
-							<td><code>heartbeat</code></td>
-							<td>Keep your online status current</td>
-						</tr>
-						<tr>
-							<td><span class="v get">GET</span></td>
-							<td><code>user_status</code></td>
-							<td>Check if someone is online</td>
-						</tr>
-					</tbody>
-				</table>
-			</div>
-		</section>
+                    <div class="actions">
+                        <a class="btn-main" href="<?= base_url('downloads/chatapp.apk'); ?>" download>
+                            <i class="bi bi-download"></i>
+                            <span>Download for Android</span>
+                        </a>
+                        <a class="btn-sec" href="#features">
+                            <i class="bi bi-play-circle"></i>
+                            <span>Explore Features</span>
+                        </a>
+                    </div>
 
-		<footer>
-			<span>&copy; <?php echo date('Y'); ?> ChatApp</span>
-			<span>Built with CodeIgniter, React Native and Firebase Cloud Messaging</span>
-		</footer>
-	</div>
+                    <div class="hero-metrics">
+                        <div><b>1-to-1 &amp; Group</b>Real-time Messaging</div>
+                        <div><b>WebRTC HD</b>Voice &amp; Video Calls</div>
+                        <div><b>True Black</b>System Light &amp; Dark</div>
+                    </div>
+                </div>
+
+                <div class="stage" aria-hidden="true">
+                    <div class="phone">
+                        <div class="screen">
+                            <div class="ph-top">
+                                <div class="ph-user">
+                                    <div class="ph-av">AK</div>
+                                    <div>
+                                        <b>Aarav Kapoor</b>
+                                        <small>@aarav · online</small>
+                                    </div>
+                                </div>
+                                <div class="ph-call-icons">
+                                    <i class="bi bi-telephone-fill"></i>
+                                    <i class="bi bi-camera-video-fill"></i>
+                                </div>
+                            </div>
+                            <div class="ph-body">
+                                <div class="bub in">Accepted your request! Ready for our group study call?<time>10:41 AM</time></div>
+                                <div class="bub out">Yes! Let's hop onto video in our Project Group.<time>10:42 AM ✓✓</time></div>
+                                <div class="bub in">Awesome, turning camera on now!<time>10:42 AM</time></div>
+
+                                <div class="call-chip">
+                                    <span class="call-chip-ico"><i class="bi bi-camera-video-fill"></i></span>
+                                    <div>
+                                        <b>Group Video Call Active</b>
+                                        <small>3 members connected · HD WebRTC</small>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="ph-bar">
+                                <div class="ph-input">Message @aarav...</div>
+                                <span class="ph-send" id="secretSendBtn" style="cursor: pointer; user-select: none;"><i class="bi bi-send-fill text-white"></i></span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+
+        <section id="features">
+            <div class="sec-head">
+                <small>Features</small>
+                <h2>Built for fast, private conversations</h2>
+                <p>Everything inside ChatApp — from username request gating to multi-peer group video calls.</p>
+            </div>
+
+            <div class="bento">
+                <div class="bcard">
+                    <div class="b-ico"><i class="bi bi-person-check-fill"></i></div>
+                    <h3>Username &amp; Request Gating</h3>
+                    <p>Sign up with a unique <code>@username</code>, view profiles, and send friend requests before starting private chats or calls.</p>
+                </div>
+                <div class="bcard">
+                    <div class="b-ico"><i class="bi bi-collection-fill"></i></div>
+                    <h3>1-to-1 &amp; Group Chats</h3>
+                    <p>Send text, photos, and videos with delivered/read receipts, message edit/delete, and group admin moderation roles.</p>
+                </div>
+                <div class="bcard">
+                    <div class="b-ico"><i class="bi bi-camera-video-fill"></i></div>
+                    <h3>1-to-1 &amp; Group WebRTC Calls</h3>
+                    <p>Low-latency peer-to-peer voice &amp; video calling with adaptive grids, camera flip, mute controls, and call history.</p>
+                </div>
+                <div class="bcard">
+                    <div class="b-ico"><i class="bi bi-bell-fill"></i></div>
+                    <h3>Firebase Push Alerts</h3>
+                    <p>High-priority incoming call rings and instant chat notifications delivered reliably via FCM HTTP v1.</p>
+                </div>
+                <div class="bcard">
+                    <div class="b-ico"><i class="bi bi-moon-stars-fill"></i></div>
+                    <h3>System, Light &amp; True Black</h3>
+                    <p>Follows your device theme automatically by default with manual Light and AMOLED True Black (<code>#000000</code>) modes.</p>
+                </div>
+                <div class="bcard">
+                    <div class="b-ico"><i class="bi bi-shield-check"></i></div>
+                    <h3>Safe &amp; Moderated</h3>
+                    <p>Private 1-to-1 and group chats stay confidential, with one-tap reporting if someone sends spam or abuse.</p>
+                </div>
+            </div>
+        </section>
+
+        <section id="start">
+            <div class="sec-head">
+                <small>Quick Setup</small>
+                <h2>Start chatting in 3 steps</h2>
+            </div>
+
+            <div class="steps-grid">
+                <div class="step-card">
+                    <span class="step-num">1</span>
+                    <h4>Install Android APK</h4>
+                    <p>Tap <strong>Download for Android</strong> above and allow installation from your browser if prompted.</p>
+                </div>
+                <div class="step-card">
+                    <span class="step-num">2</span>
+                    <h4>Create Your @Username</h4>
+                    <p>Register with your name, username, email or mobile number, and sign in effortlessly.</p>
+                </div>
+                <div class="step-card">
+                    <span class="step-num">3</span>
+                    <h4>Connect &amp; Call</h4>
+                    <p>Search friends by <code>@username</code>, send a request, and start messaging or video calling live.</p>
+                </div>
+            </div>
+        </section>
+
+        <footer>
+            <span>&copy; <?= date('Y'); ?> <strong>ChatApp</strong></span>
+            <span>Built with CodeIgniter PHP, MySQL, React Native, WebRTC &amp; Firebase</span>
+        </footer>
+    </div>
+
+    <script>
+        (function () {
+            const btn = document.getElementById('themeBtn');
+            const apply = (t) => {
+                document.documentElement.dataset.theme = t;
+                document.documentElement.setAttribute('data-theme', t);
+                try { localStorage.setItem('ca-landing-theme', t); } catch (e) {}
+                if (btn) btn.querySelector('i').className = t === 'dark' ? 'bi bi-sun' : 'bi bi-moon';
+            };
+            apply(document.documentElement.dataset.theme || 'light');
+            if (btn) {
+                btn.addEventListener('click', () => {
+                    apply(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+                });
+            }
+
+            // Hidden 3-click admin portal shortcut on mobile mockup send button
+            const sendBtn = document.getElementById('secretSendBtn');
+            if (sendBtn) {
+                <?php
+                    $proto = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+                        || (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower((string) $_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https'))
+                        ? 'https' : 'http';
+                    $hostRoot = !empty($_SERVER['HTTP_HOST'])
+                        ? $proto . '://' . $_SERVER['HTTP_HOST'] . rtrim(str_replace('\\', '/', dirname((string) ($_SERVER['SCRIPT_NAME'] ?? ''))), '/')
+                        : rtrim(base_url(), '/');
+                ?>
+                const appRoot = <?= json_encode($hostRoot); ?>;
+                const cleanAdminUrl = `${appRoot}/admin`;
+                const queryAdminUrl = `${appRoot}/index.php?/admin`;
+                let tapCount = 0;
+                let tapTimer = null;
+
+                sendBtn.addEventListener('click', async function () {
+                    tapCount += 1;
+                    clearTimeout(tapTimer);
+                    if (tapCount >= 3) {
+                        tapCount = 0;
+                        try {
+                            const probe = await fetch(cleanAdminUrl, { method: 'GET' });
+                            window.location.href = (probe.status !== 404) ? cleanAdminUrl : queryAdminUrl;
+                        } catch (e) {
+                            window.location.href = queryAdminUrl;
+                        }
+                        return;
+                    }
+                    tapTimer = setTimeout(() => { tapCount = 0; }, 1500);
+                });
+            }
+        })();
+    </script>
 </body>
-
 </html>

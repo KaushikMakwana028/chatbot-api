@@ -106,5 +106,44 @@ $route['api/call_signal']          = 'api/call_signal';
 $route['api/call_signals']         = 'api/call_signals';
 $route['api/call_logs']            = 'api/call_logs';
 
+// Group WebRTC Calling Routes
+$route['api/group_call_start']     = 'api/group_call_start';
+$route['api/group_call_join']      = 'api/group_call_join';
+$route['api/group_call_leave']     = 'api/group_call_leave';
+$route['api/group_call_status']    = 'api/group_call_status';
+$route['api/incoming_group_call']  = 'api/incoming_group_call';
+$route['api/group_call_signal']    = 'api/group_call_signal';
+$route['api/group_call_signals']   = 'api/group_call_signals';
+$route['api/report']               = 'api/report';
+
 $route['api/(:any)']               = 'api/$1';
+
+/*
+| -------------------------------------------------------------------------
+| ADMIN PANEL ROUTES (Live & Local Clean URLs)
+| -------------------------------------------------------------------------
+*/
+$route['admin']                              = 'admin/welcome';
+$route['admin/login']                        = 'admin/login';
+$route['admin/login/logout']                 = 'admin/login/logout';
+$route['admin/logout']                       = 'admin/login/logout';
+$route['admin/home']                         = 'admin/home';
+$route['admin/home/chart_data']              = 'admin/home/chart_data';
+$route['admin/users']                        = 'admin/users';
+$route['admin/users/detail/(:num)']          = 'admin/users/detail/$1';
+$route['admin/users/toggle_block/(:num)']    = 'admin/users/toggle_block/$1';
+$route['admin/users/delete/(:num)']          = 'admin/users/delete/$1';
+$route['admin/groups']                       = 'admin/groups';
+$route['admin/groups/detail/(:num)']         = 'admin/groups/detail/$1';
+$route['admin/groups/delete/(:num)']         = 'admin/groups/delete/$1';
+$route['admin/reports']                      = 'admin/reports';
+$route['admin/reports/dismiss/(:num)']       = 'admin/reports/dismiss/$1';
+$route['admin/reports/block_user/(:num)']    = 'admin/reports/block_user/$1';
+$route['admin/announcements']                = 'admin/announcements';
+$route['admin/announcements/send']           = 'admin/announcements/send';
+$route['admin/call_logs']                    = 'admin/call_logs';
+$route['admin/change_password']              = 'admin/change_password';
+$route['admin/(:any)']                       = 'admin/$1';
+$route['admin/(:any)/(:any)']                = 'admin/$1/$2';
+$route['admin/(:any)/(:any)/(:any)']         = 'admin/$1/$2/$3';
 
