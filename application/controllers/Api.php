@@ -718,22 +718,9 @@ class Api extends CI_Controller
             ? ['status' => 'self', 'request_id' => null]
             : $this->get_connection_info($my_id, $target_id);
 
-        // Fetch posts for this user
-        $posts = $this->db->where('user_id', $target_id)
-            ->order_by('id', 'DESC')
-            ->get('user_posts')
-            ->result_array();
-
-        $formatted_posts = [];
-        foreach ($posts as $p) {
-            $formatted_posts[] = [
-                'id'         => (int)$p['id'],
-                'user_id'    => (int)$p['user_id'],
-                'image_url'  => $this->get_full_url($p['image_url']),
-                'caption'    => $p['caption'] ?? '',
-                'created_at' => $p['created_at']
-            ];
-        }
+        $block = ($target_id === $my_id)
+            ? ['blocked_by_me' => false, 'has_blocked_me' => false, 'either_blocked' => false]
+            : $this->get_block_status($my_id, $target_id);
 
         $friends_count = (int)$this->db->where('status', 'accepted')
             ->group_start()
@@ -745,16 +732,18 @@ class Api extends CI_Controller
         $profile = $this->format_user($target);
         $profile['connection_status'] = $conn['status'];
         $profile['request_id']        = $conn['request_id'];
-        $profile['posts_count']       = count($formatted_posts);
         $profile['friends_count']     = $friends_count;
+        $profile['is_blocked_by_me']  = $block['blocked_by_me'];
+        $profile['has_blocked_me']    = $block['has_blocked_me'];
+        $profile['is_blocked']        = $block['either_blocked'];
 
         $this->response(true, 'User profile retrieved successfully', [
             'user'              => $profile,
             'connection_status' => $conn['status'],
             'request_id'        => $conn['request_id'],
-            'posts_count'       => count($formatted_posts),
             'friends_count'     => $friends_count,
-            'posts'             => $formatted_posts
+            'is_blocked_by_me'  => $block['blocked_by_me'],
+            'has_blocked_me'    => $block['has_blocked_me']
         ], 200);
     }
 
@@ -778,6 +767,11 @@ class Api extends CI_Controller
         $receiver = $this->db->select('id, name, username')->where('id', $receiver_id)->get('users')->row_array();
         if (!$receiver) {
             $this->response(false, 'User not found', null, 404);
+        }
+
+        $block = $this->get_block_status($my_id, $receiver_id);
+        if ($block['either_blocked']) {
+            $this->response(false, 'Cannot send a connection request while one of you has blocked the other', null, 403);
         }
 
         $existing = $this->db->group_start()
@@ -996,189 +990,6 @@ class Api extends CI_Controller
     }
 
     /**
-     * POST api/upload_post
-     * Uploads an Instagram-style photo post (jpg/png/webp <= 5MB) with optional caption.
-     */
-    public function upload_post()
-    {
-        $user = $this->authenticate();
-
-        if (!isset($_FILES['image']) || $_FILES['image']['error'] !== UPLOAD_ERR_OK) {
-            $this->response(false, 'Please select a valid image file to upload', null, 422);
-        }
-
-        if ((int)$_FILES['image']['size'] > self::MAX_POST_UPLOAD_BYTES) {
-            $this->response(false, 'Post image must not exceed 5MB', null, 422);
-        }
-
-        $finfo = new finfo(FILEINFO_MIME_TYPE);
-        $mime  = $finfo->file($_FILES['image']['tmp_name']);
-
-        $allowed_mimes = [
-            'image/jpeg'  => 'jpg',
-            'image/pjpeg' => 'jpg',
-            'image/png'   => 'png',
-            'image/webp'  => 'webp'
-        ];
-
-        if (!isset($allowed_mimes[$mime])) {
-            $this->response(false, 'Invalid image format. Allowed formats: JPG, PNG, WEBP', null, 422);
-        }
-
-        $ext      = $allowed_mimes[$mime];
-        $filename = 'post_' . $user['id'] . '_' . bin2hex(random_bytes(12)) . '.' . $ext;
-        $target   = FCPATH . self::UPLOAD_POSTS_DIR . $filename;
-
-        if (!move_uploaded_file($_FILES['image']['tmp_name'], $target)) {
-            $this->response(false, 'Failed to save post image to disk', null, 500);
-        }
-
-        $rel_path = self::UPLOAD_POSTS_DIR . $filename;
-        $caption  = trim((string)$this->get_input('caption', ''));
-        $now      = date('Y-m-d H:i:s');
-
-        $this->db->insert('user_posts', [
-            'user_id'    => (int)$user['id'],
-            'image_url'  => $rel_path,
-            'caption'    => $caption !== '' ? $caption : null,
-            'created_at' => $now
-        ]);
-        $post_id = (int)$this->db->insert_id();
-
-        $this->response(true, 'Photo posted successfully', [
-            'post' => [
-                'id'         => $post_id,
-                'user_id'    => (int)$user['id'],
-                'image_url'  => base_url($rel_path),
-                'caption'    => $caption,
-                'created_at' => $now
-            ]
-        ], 201);
-    }
-
-    /**
-     * GET api/user_posts
-     * Returns posts for the given user_id (or current user if omitted).
-     */
-    public function user_posts()
-    {
-        $current_user = $this->authenticate();
-        $target_id    = (int)$this->get_input('user_id', $current_user['id']);
-
-        $posts = $this->db->where('user_id', $target_id)
-            ->order_by('id', 'DESC')
-            ->get('user_posts')
-            ->result_array();
-
-        $formatted = [];
-        foreach ($posts as $p) {
-            $formatted[] = [
-                'id'         => (int)$p['id'],
-                'user_id'    => (int)$p['user_id'],
-                'image_url'  => $this->get_full_url($p['image_url']),
-                'caption'    => $p['caption'] ?? '',
-                'created_at' => $p['created_at']
-            ];
-        }
-
-        $this->response(true, 'User posts retrieved successfully', [
-            'posts' => $formatted
-        ], 200);
-    }
-
-    /**
-     * POST api/delete_post
-     * Deletes a user's own photo post.
-     */
-    public function delete_post()
-    {
-        $current_user = $this->authenticate();
-        $my_id        = (int)$current_user['id'];
-        $post_id      = (int)$this->get_input('post_id');
-
-        if ($post_id <= 0) {
-            $this->response(false, 'post_id is required', null, 422);
-        }
-
-        $post = $this->db->where('id', $post_id)->get('user_posts')->row_array();
-        if (!$post) {
-            $this->response(false, 'Post not found', null, 404);
-        }
-        if ((int)$post['user_id'] !== $my_id) {
-            $this->response(false, 'You can only delete your own posts', null, 403);
-        }
-
-        if (!empty($post['image_url'])) {
-            $file_path = FCPATH . ltrim($post['image_url'], '/');
-            $real_dir  = realpath(FCPATH . self::UPLOAD_POSTS_DIR);
-            $real_file = realpath($file_path);
-            if ($real_dir && $real_file && strpos($real_file, $real_dir) === 0 && is_file($real_file)) {
-                @unlink($real_file);
-            }
-        }
-
-        $this->db->where('id', $post_id)->delete('user_posts');
-
-        $this->response(true, 'Post deleted successfully', [
-            'post_id' => $post_id
-        ], 200);
-    }
-
-    /**
-     * GET api/feed
-     * Returns photo posts from connected friends and self.
-     */
-    public function feed()
-    {
-        $current_user = $this->authenticate();
-        $my_id        = (int)$current_user['id'];
-
-        $friend_rows = $this->db->where('status', 'accepted')
-            ->group_start()
-            ->where('sender_id', $my_id)
-            ->or_where('receiver_id', $my_id)
-            ->group_end()
-            ->get('friend_requests')
-            ->result_array();
-
-        $allowed_ids = [$my_id];
-        foreach ($friend_rows as $fr) {
-            $allowed_ids[] = ((int)$fr['sender_id'] === $my_id) ? (int)$fr['receiver_id'] : (int)$fr['sender_id'];
-        }
-        $allowed_ids = array_values(array_unique($allowed_ids));
-
-        $rows = $this->db->select('p.id, p.user_id, p.image_url, p.caption, p.created_at, u.name AS user_name, u.username, u.profile_image')
-            ->from('user_posts p')
-            ->join('users u', 'u.id = p.user_id', 'inner')
-            ->where_in('p.user_id', $allowed_ids)
-            ->order_by('p.id', 'DESC')
-            ->limit(50)
-            ->get()
-            ->result_array();
-
-        $posts = [];
-        foreach ($rows as $r) {
-            $posts[] = [
-                'id'         => (int)$r['id'],
-                'user_id'    => (int)$r['user_id'],
-                'image_url'  => $this->get_full_url($r['image_url']),
-                'caption'    => $r['caption'] ?? '',
-                'created_at' => $r['created_at'],
-                'user'       => [
-                    'id'            => (int)$r['user_id'],
-                    'name'          => $r['user_name'],
-                    'username'      => $r['username'],
-                    'profile_image' => !empty($r['profile_image']) ? $this->get_full_url($r['profile_image']) : null
-                ]
-            ];
-        }
-
-        $this->response(true, 'Feed retrieved successfully', [
-            'posts' => $posts
-        ], 200);
-    }
-
-    /**
      * GET api/conversations
      * Returns all conversations ordered by recent activity with unread counts.
      */
@@ -1208,6 +1019,60 @@ class Api extends CI_Controller
 
         $rows = $this->db->query($sql, [$my_id, $my_id, $my_id, $my_id])->result_array();
 
+        $archivedDirectIds = [];
+        if ($this->db->table_exists('archived_chats')) {
+            $archRows = $this->db->select('target_id')
+                ->where('user_id', $my_id)
+                ->where('chat_type', 'direct')
+                ->get('archived_chats')
+                ->result_array();
+            foreach ($archRows as $ar) {
+                $archivedDirectIds[(int)$ar['target_id']] = true;
+            }
+        }
+
+        $mutedDirectIds = [];
+        if ($this->db->table_exists('chat_mutes')) {
+            $muteRows = $this->db->select('target_id')
+                ->where('user_id', $my_id)
+                ->where('chat_type', 'direct')
+                ->get('chat_mutes')
+                ->result_array();
+            foreach ($muteRows as $mr) {
+                $mutedDirectIds[(int)$mr['target_id']] = true;
+            }
+        }
+
+        $clearedDirectMap = [];
+        if ($this->db->table_exists('cleared_chats')) {
+            $clrRows = $this->db->select('target_id, cleared_before_id')
+                ->where('user_id', $my_id)
+                ->where('chat_type', 'direct')
+                ->get('cleared_chats')
+                ->result_array();
+            foreach ($clrRows as $cr) {
+                $clearedDirectMap[(int)$cr['target_id']] = (int)$cr['cleared_before_id'];
+            }
+        }
+
+        $blockedByMeIds = [];
+        $blockedMeIds   = [];
+        if ($this->db->table_exists('blocked_users')) {
+            $bRows = $this->db->group_start()
+                ->where('blocker_id', $my_id)
+                ->or_where('blocked_id', $my_id)
+                ->group_end()
+                ->get('blocked_users')
+                ->result_array();
+            foreach ($bRows as $br) {
+                if ((int)$br['blocker_id'] === $my_id) {
+                    $blockedByMeIds[(int)$br['blocked_id']] = true;
+                } else {
+                    $blockedMeIds[(int)$br['blocker_id']] = true;
+                }
+            }
+        }
+
         $list = [];
         foreach ($rows as $r) {
             $partner_online = (int)$r['partner_is_online'];
@@ -1217,10 +1082,14 @@ class Api extends CI_Controller
                 }
             }
 
-            $conn = $this->get_connection_info($my_id, (int)$r['partner_id']);
+            $pid  = (int)$r['partner_id'];
+            $cid  = (int)$r['conversation_id'];
+            $conn = $this->get_connection_info($my_id, $pid);
+            $isBlockedByMe = isset($blockedByMeIds[$pid]);
+            $hasBlockedMe  = isset($blockedMeIds[$pid]);
 
             $partner = [
-                'id'                => (int)$r['partner_id'],
+                'id'                => $pid,
                 'name'              => $r['partner_name'],
                 'username'          => $r['partner_username'] ?? null,
                 'email'             => $r['partner_email'],
@@ -1230,11 +1099,15 @@ class Api extends CI_Controller
                 'last_seen'         => $r['partner_last_seen'],
                 'is_online'         => $partner_online,
                 'connection_status' => $conn['status'],
-                'request_id'        => $conn['request_id']
+                'request_id'        => $conn['request_id'],
+                'is_blocked_by_me'  => $isBlockedByMe,
+                'has_blocked_me'    => $hasBlockedMe,
+                'is_blocked'        => ($isBlockedByMe || $hasBlockedMe),
             ];
 
-            $last_message = null;
-            if (!empty($r['msg_id'])) {
+            $clearedBefore = $clearedDirectMap[$cid] ?? 0;
+            $last_message  = null;
+            if (!empty($r['msg_id']) && (int)$r['msg_id'] > $clearedBefore) {
                 $is_msg_deleted = !empty($r['msg_is_deleted']);
                 $deleted_for_me = ((int)$r['msg_sender_id'] === $my_id && !empty($r['msg_deleted_by_sender'])) ||
                     ((int)$r['msg_receiver_id'] === $my_id && !empty($r['msg_deleted_by_receiver']));
@@ -1257,10 +1130,12 @@ class Api extends CI_Controller
             }
 
             $list[] = [
-                'id'           => (int)$r['conversation_id'],
+                'id'           => $cid,
                 'partner'      => $partner,
                 'last_message' => $last_message,
-                'unread_count' => (int)$r['unread_count'],
+                'unread_count' => $clearedBefore > 0 ? 0 : (int)$r['unread_count'],
+                'is_archived'  => isset($archivedDirectIds[$cid]),
+                'is_muted'     => isset($mutedDirectIds[$cid]),
                 'updated_at'   => $r['updated_at']
             ];
         }
@@ -1276,6 +1151,7 @@ class Api extends CI_Controller
      */
     public function messages()
     {
+        $this->ensure_schema();
         $current_user = $this->authenticate();
         $my_id = (int)$current_user['id'];
 
@@ -1312,13 +1188,30 @@ class Api extends CI_Controller
             $this->response(false, 'Either other_user_id or conversation_id is required', null, 422);
         }
 
+        // Fetch cleared_before_id BEFORE starting the messages query builder chain!
+        $cleared_before_id = 0;
+        if ($this->db->table_exists('cleared_chats')) {
+            $clr = $this->db->where('user_id', $my_id)
+                ->where('chat_type', 'direct')
+                ->where('target_id', $conv_id)
+                ->get('cleared_chats')
+                ->row_array();
+            if ($clr && (int)$clr['cleared_before_id'] > 0) {
+                $cleared_before_id = (int)$clr['cleared_before_id'];
+            }
+        }
+
         // When fetching messages sent to me that are 'sent', mark them 'delivered'
         $this->db->where('conversation_id', $conv_id)
             ->where('receiver_id', $my_id)
             ->where('status', 'sent')
             ->update('messages', ['status' => 'delivered']);
 
+        $this->db->reset_query();
         $this->db->where('conversation_id', $conv_id);
+        if ($cleared_before_id > 0) {
+            $this->db->where('id >', $cleared_before_id);
+        }
 
         // Exclude messages deleted by current user for "me"
         $this->db->group_start()
@@ -1345,24 +1238,35 @@ class Api extends CI_Controller
             $raw_messages = array_reverse($this->db->get('messages')->result_array());
         }
 
+        $reply_ids = [];
+        foreach ($raw_messages as $rm) {
+            if (!empty($rm['reply_to_message_id'])) {
+                $reply_ids[] = (int)$rm['reply_to_message_id'];
+            }
+        }
+        $reply_map = $this->format_reply_map($reply_ids);
+
         $formatted = [];
         foreach ($raw_messages as $m) {
             $is_del = !empty($m['is_deleted']);
             $is_edt = !empty($m['is_edited']) && !$is_del;
+            $rid = !empty($m['reply_to_message_id']) ? (int)$m['reply_to_message_id'] : null;
             $formatted[] = [
-                'id'              => (int)$m['id'],
-                'conversation_id' => (int)$m['conversation_id'],
-                'sender_id'       => (int)$m['sender_id'],
-                'receiver_id'     => (int)$m['receiver_id'],
-                'message_type'    => $m['message_type'],
-                'message_text'    => $is_del ? 'This message was deleted' : $m['message_text'],
-                'media_url'       => ($is_del || empty($m['media_url'])) ? null : base_url($m['media_url']),
-                'media_size'      => $is_del ? 0 : (int)$m['media_size'],
-                'status'          => $m['status'],
-                'created_at'      => $m['created_at'],
-                'is_edited'       => (bool)$is_edt,
-                'edited_at'       => $m['edited_at'] ?? null,
-                'is_deleted'      => (bool)$is_del
+                'id'                  => (int)$m['id'],
+                'conversation_id'     => (int)$m['conversation_id'],
+                'sender_id'           => (int)$m['sender_id'],
+                'receiver_id'         => (int)$m['receiver_id'],
+                'message_type'        => $m['message_type'],
+                'message_text'        => $is_del ? 'This message was deleted' : $m['message_text'],
+                'media_url'           => ($is_del || empty($m['media_url'])) ? null : base_url($m['media_url']),
+                'media_size'          => $is_del ? 0 : (int)$m['media_size'],
+                'status'              => $m['status'],
+                'created_at'          => $m['created_at'],
+                'is_edited'           => (bool)$is_edt,
+                'edited_at'           => $m['edited_at'] ?? null,
+                'is_deleted'          => (bool)$is_del,
+                'reply_to_message_id' => $rid,
+                'reply_to'            => ($rid && isset($reply_map[$rid])) ? $reply_map[$rid] : null,
             ];
         }
 
@@ -1378,10 +1282,12 @@ class Api extends CI_Controller
      */
     public function send_message()
     {
+        $this->ensure_schema();
         $current_user = $this->authenticate();
         $sender_id    = (int)$current_user['id'];
         $receiver_id  = (int)$this->get_input('receiver_id');
         $message_text = (string)$this->get_input('message_text');
+        $reply_to_id  = (int)$this->get_input('reply_to_message_id', 0);
 
         if (empty($receiver_id)) {
             $this->response(false, 'receiver_id is required', null, 422);
@@ -1401,6 +1307,12 @@ class Api extends CI_Controller
             $this->response(false, 'Recipient user not found', null, 404);
         }
 
+        // Check block status
+        $block = $this->get_block_status($sender_id, $receiver_id);
+        if ($block['either_blocked']) {
+            $this->response(false, 'Cannot send message because one of you has blocked the other', null, 403);
+        }
+
         // Instagram-style connection gate: request must be accepted before chatting
         if (!$this->are_users_connected($sender_id, $receiver_id)) {
             $this->response(false, 'Connection request must be accepted before sending messages', null, 403);
@@ -1409,20 +1321,31 @@ class Api extends CI_Controller
         $conv_id = $this->get_or_create_conversation($sender_id, $receiver_id);
         $now     = date('Y-m-d H:i:s');
 
+        $valid_reply_id = null;
+        if ($reply_to_id > 0) {
+            $ref = $this->db->where('id', $reply_to_id)->where('conversation_id', $conv_id)->get('messages')->row_array();
+            if ($ref) {
+                $valid_reply_id = (int)$ref['id'];
+            }
+        }
+
         // Multi-step DB transaction
         $this->db->trans_start();
 
         $msg_data = [
-            'conversation_id' => $conv_id,
-            'sender_id'       => $sender_id,
-            'receiver_id'     => $receiver_id,
-            'message_type'    => 'text',
-            'message_text'    => $message_text,
-            'media_url'       => null,
-            'media_size'      => 0,
-            'status'          => 'sent',
-            'created_at'      => $now
+            'conversation_id'     => $conv_id,
+            'sender_id'           => $sender_id,
+            'receiver_id'         => $receiver_id,
+            'message_type'        => 'text',
+            'message_text'        => $message_text,
+            'media_url'           => null,
+            'media_size'          => 0,
+            'status'              => 'sent',
+            'created_at'          => $now
         ];
+        if ($this->db->field_exists('reply_to_message_id', 'messages')) {
+            $msg_data['reply_to_message_id'] = $valid_reply_id;
+        }
         $this->db->insert('messages', $msg_data);
         $message_id = $this->db->insert_id();
 
@@ -1431,6 +1354,14 @@ class Api extends CI_Controller
             'updated_at'      => $now
         ]);
 
+        // Clear sender typing indicator upon sending
+        if ($this->db->table_exists('typing_status')) {
+            $this->db->where('user_id', $sender_id)
+                ->where('chat_type', 'direct')
+                ->where('target_id', $receiver_id)
+                ->delete('typing_status');
+        }
+
         $this->db->trans_complete();
 
         if ($this->db->trans_status() === FALSE) {
@@ -1438,18 +1369,22 @@ class Api extends CI_Controller
         }
 
         $msg_data['id'] = (int)$message_id;
+        $reply_map = $valid_reply_id ? $this->format_reply_map([$valid_reply_id]) : [];
+        $msg_data['reply_to'] = ($valid_reply_id && isset($reply_map[$valid_reply_id])) ? $reply_map[$valid_reply_id] : null;
 
-        // Dispatch FCM push notification
-        $sender_avatar = !empty($current_user['avatar']) ? (string)$current_user['avatar'] : '';
-        $this->send_fcm_notification($receiver_id, $current_user['name'], $message_text, [
-            'type'            => 'chat',
-            'conversation_id' => (string)$conv_id,
-            'sender_id'       => (string)$sender_id,
-            'sender_name'     => (string)$current_user['name'],
-            'sender_avatar'   => $sender_avatar,
-            'msg_type'        => 'text',
-            'message_id'      => (string)$message_id
-        ]);
+        // Dispatch FCM push notification unless receiver muted this conversation
+        if (!$this->is_chat_muted($receiver_id, 'direct', $conv_id)) {
+            $sender_avatar = !empty($current_user['avatar']) ? (string)$current_user['avatar'] : '';
+            $this->send_fcm_notification($receiver_id, $current_user['name'], $message_text, [
+                'type'            => 'chat',
+                'conversation_id' => (string)$conv_id,
+                'sender_id'       => (string)$sender_id,
+                'sender_name'     => (string)$current_user['name'],
+                'sender_avatar'   => $sender_avatar,
+                'msg_type'        => 'text',
+                'message_id'      => (string)$message_id
+            ]);
+        }
 
         $this->response(true, 'Message sent successfully', [
             'message' => $msg_data
@@ -1480,12 +1415,26 @@ class Api extends CI_Controller
             $this->response(false, 'Recipient user not found', null, 404);
         }
 
+        $this->ensure_schema();
+        $reply_to_id = (int)$this->get_input('reply_to_message_id', 0);
+
+        $block = $this->get_block_status($sender_id, $receiver_id);
+        if ($block['either_blocked']) {
+            $this->response(false, 'Cannot send media because one of you has blocked the other', null, 403);
+        }
+
         // Instagram-style connection gate: request must be accepted before sending media
         if (!$this->are_users_connected($sender_id, $receiver_id)) {
             $this->response(false, 'Connection request must be accepted before sending media', null, 403);
         }
 
-        if (!isset($_FILES['file']) || $_FILES['file']['error'] !== UPLOAD_ERR_OK) {
+        if (!isset($_FILES['file'])) {
+            $this->response(false, 'Please select a valid file to upload', null, 422);
+        }
+        if ($_FILES['file']['error'] === UPLOAD_ERR_INI_SIZE || $_FILES['file']['error'] === UPLOAD_ERR_FORM_SIZE) {
+            $this->response(false, 'Media file exceeds maximum allowed size of 2MB', null, 422);
+        }
+        if ($_FILES['file']['error'] !== UPLOAD_ERR_OK) {
             $this->response(false, 'Please select a valid file to upload', null, 422);
         }
 
@@ -1494,23 +1443,39 @@ class Api extends CI_Controller
             $this->response(false, 'Media file exceeds maximum allowed size of 2MB', null, 422);
         }
 
-        // Verify true MIME type using finfo
+        // Verify true MIME type using finfo (with extension fallback for AAC/M4A voice notes)
         $finfo = new finfo(FILEINFO_MIME_TYPE);
         $mime  = $finfo->file($_FILES['file']['tmp_name']);
+        $orig_ext = strtolower(pathinfo($_FILES['file']['name'] ?? '', PATHINFO_EXTENSION));
 
         $allowed_mimes = [
-            'image/jpeg'  => ['ext' => 'jpg', 'type' => 'image'],
-            'image/pjpeg' => ['ext' => 'jpg', 'type' => 'image'],
-            'image/png'   => ['ext' => 'png', 'type' => 'image'],
-            'image/webp'  => ['ext' => 'webp', 'type' => 'image'],
-            'video/mp4'   => ['ext' => 'mp4', 'type' => 'video']
+            'image/jpeg'       => ['ext' => 'jpg', 'type' => 'image'],
+            'image/pjpeg'      => ['ext' => 'jpg', 'type' => 'image'],
+            'image/png'        => ['ext' => 'png', 'type' => 'image'],
+            'image/webp'       => ['ext' => 'webp', 'type' => 'image'],
+            'video/mp4'        => ['ext' => 'mp4', 'type' => 'video'],
+            'audio/mp4'        => ['ext' => 'm4a', 'type' => 'audio'],
+            'audio/x-m4a'      => ['ext' => 'm4a', 'type' => 'audio'],
+            'audio/m4a'        => ['ext' => 'm4a', 'type' => 'audio'],
+            'audio/aac'        => ['ext' => 'aac', 'type' => 'audio'],
+            'audio/mpeg'       => ['ext' => 'mp3', 'type' => 'audio'],
+            'audio/3gpp'       => ['ext' => '3gp', 'type' => 'audio'],
+            'audio/ogg'        => ['ext' => 'ogg', 'type' => 'audio'],
+            'video/3gpp'       => ['ext' => 'm4a', 'type' => 'audio'],
+            'application/octet-stream' => null,
         ];
 
-        if (!isset($allowed_mimes[$mime])) {
-            $this->response(false, 'Invalid file format. Allowed: JPG, PNG, WEBP, MP4', null, 422);
+        $meta = $allowed_mimes[$mime] ?? null;
+        if ($mime === 'video/mp4' && in_array($orig_ext, ['m4a', 'aac'], true)) {
+            $meta = ['ext' => $orig_ext, 'type' => 'audio'];
+        } elseif ($meta === null && in_array($orig_ext, ['m4a', 'aac', 'mp3', '3gp', 'ogg'], true)) {
+            $meta = ['ext' => $orig_ext, 'type' => 'audio'];
         }
 
-        $meta         = $allowed_mimes[$mime];
+        if (!$meta) {
+            $this->response(false, 'Invalid file format. Allowed: JPG, PNG, WEBP, MP4, M4A, AAC, MP3', null, 422);
+        }
+
         $msg_type     = $meta['type'];
         $filename     = bin2hex(random_bytes(16)) . '.' . $meta['ext'];
         $target_path  = FCPATH . self::UPLOAD_CHAT_DIR . $filename;
@@ -1525,20 +1490,31 @@ class Api extends CI_Controller
         $conv_id = $this->get_or_create_conversation($sender_id, $receiver_id);
         $now     = date('Y-m-d H:i:s');
 
+        $valid_reply_id = null;
+        if ($reply_to_id > 0) {
+            $ref = $this->db->where('id', $reply_to_id)->where('conversation_id', $conv_id)->get('messages')->row_array();
+            if ($ref) {
+                $valid_reply_id = (int)$ref['id'];
+            }
+        }
+
         // Multi-step DB transaction
         $this->db->trans_start();
 
         $msg_data = [
-            'conversation_id' => $conv_id,
-            'sender_id'       => $sender_id,
-            'receiver_id'     => $receiver_id,
-            'message_type'    => $msg_type,
-            'message_text'    => $caption !== '' ? $caption : null,
-            'media_url'       => $rel_media_url,
-            'media_size'      => $file_size,
-            'status'          => 'sent',
-            'created_at'      => $now
+            'conversation_id'     => $conv_id,
+            'sender_id'           => $sender_id,
+            'receiver_id'         => $receiver_id,
+            'message_type'        => $msg_type,
+            'message_text'        => $caption !== '' ? $caption : null,
+            'media_url'           => $rel_media_url,
+            'media_size'          => $file_size,
+            'status'              => 'sent',
+            'created_at'          => $now
         ];
+        if ($this->db->field_exists('reply_to_message_id', 'messages')) {
+            $msg_data['reply_to_message_id'] = $valid_reply_id;
+        }
         $this->db->insert('messages', $msg_data);
         $message_id = $this->db->insert_id();
 
@@ -1555,23 +1531,33 @@ class Api extends CI_Controller
 
         $msg_data['id'] = (int)$message_id;
         $msg_data['media_url'] = $full_media_url;
+        $reply_map = $valid_reply_id ? $this->format_reply_map([$valid_reply_id]) : [];
+        $msg_data['reply_to'] = ($valid_reply_id && isset($reply_map[$valid_reply_id])) ? $reply_map[$valid_reply_id] : null;
 
-        // Push notification body is "📷 Photo" or "🎥 Video"
-        $push_body = ($msg_type === 'image') ? '📷 Photo' : '🎥 Video';
+        // Push notification body
+        if ($msg_type === 'image') {
+            $push_body = '📷 Photo';
+        } elseif ($msg_type === 'audio') {
+            $push_body = '🎤 Voice message';
+        } else {
+            $push_body = '🎥 Video';
+        }
         if (!empty($caption)) {
             $push_body .= ': ' . $caption;
         }
 
-        $sender_avatar = !empty($current_user['avatar']) ? (string)$current_user['avatar'] : '';
-        $this->send_fcm_notification($receiver_id, $current_user['name'], $push_body, [
-            'type'            => 'chat',
-            'conversation_id' => (string)$conv_id,
-            'sender_id'       => (string)$sender_id,
-            'sender_name'     => (string)$current_user['name'],
-            'sender_avatar'   => $sender_avatar,
-            'msg_type'        => $msg_type,
-            'message_id'      => (string)$message_id
-        ]);
+        if (!$this->is_chat_muted($receiver_id, 'direct', $conv_id)) {
+            $sender_avatar = !empty($current_user['avatar']) ? (string)$current_user['avatar'] : '';
+            $this->send_fcm_notification($receiver_id, $current_user['name'], $push_body, [
+                'type'            => 'chat',
+                'conversation_id' => (string)$conv_id,
+                'sender_id'       => (string)$sender_id,
+                'sender_name'     => (string)$current_user['name'],
+                'sender_avatar'   => $sender_avatar,
+                'msg_type'        => $msg_type,
+                'message_id'      => (string)$message_id
+            ]);
+        }
 
         $this->response(true, 'Media sent successfully', [
             'message'   => $msg_data,
@@ -1635,6 +1621,17 @@ class Api extends CI_Controller
             $this->response(false, 'You can only edit your own messages', null, 403);
         }
 
+        if (!empty($msg['group_id'])) {
+            $membership = $this->db->where('group_id', (int)$msg['group_id'])
+                ->where('user_id', $my_id)
+                ->where('status', 'active')
+                ->get('group_members')
+                ->row_array();
+            if (!$membership) {
+                $this->response(false, 'You must be an active member of this group', null, 403);
+            }
+        }
+
         if (!empty($msg['is_deleted'])) {
             $this->response(false, 'Deleted messages cannot be edited', null, 400);
         }
@@ -1651,21 +1648,30 @@ class Api extends CI_Controller
         ]);
 
         $updated_msg = $this->db->where('id', $message_id)->get('messages')->row_array();
+        $reply_map = !empty($updated_msg['reply_to_message_id'])
+            ? $this->format_reply_map([(int)$updated_msg['reply_to_message_id']])
+            : [];
+        $rid = !empty($updated_msg['reply_to_message_id']) ? (int)$updated_msg['reply_to_message_id'] : null;
 
         $formatted = [
-            'id'              => (int)$updated_msg['id'],
-            'conversation_id' => (int)$updated_msg['conversation_id'],
-            'sender_id'       => (int)$updated_msg['sender_id'],
-            'receiver_id'     => (int)$updated_msg['receiver_id'],
-            'message_type'    => $updated_msg['message_type'],
-            'message_text'    => $updated_msg['message_text'],
-            'media_url'       => !empty($updated_msg['media_url']) ? base_url($updated_msg['media_url']) : null,
-            'media_size'      => (int)$updated_msg['media_size'],
-            'status'          => $updated_msg['status'],
-            'created_at'      => $updated_msg['created_at'],
-            'is_edited'       => true,
-            'edited_at'       => $updated_msg['edited_at'],
-            'is_deleted'      => false
+            'id'                  => (int)$updated_msg['id'],
+            'conversation_id'     => !empty($updated_msg['conversation_id']) ? (int)$updated_msg['conversation_id'] : null,
+            'group_id'            => !empty($updated_msg['group_id']) ? (int)$updated_msg['group_id'] : null,
+            'sender_id'           => (int)$updated_msg['sender_id'],
+            'receiver_id'         => !empty($updated_msg['receiver_id']) ? (int)$updated_msg['receiver_id'] : null,
+            'sender_name'         => $current_user['name'],
+            'sender_avatar'       => !empty($current_user['profile_image']) ? $current_user['profile_image'] : '',
+            'message_type'        => $updated_msg['message_type'],
+            'message_text'        => $updated_msg['message_text'],
+            'media_url'           => !empty($updated_msg['media_url']) ? $this->get_full_url($updated_msg['media_url']) : null,
+            'media_size'          => (int)$updated_msg['media_size'],
+            'status'              => $updated_msg['status'],
+            'created_at'          => $updated_msg['created_at'],
+            'is_edited'           => true,
+            'edited_at'           => $updated_msg['edited_at'],
+            'is_deleted'          => false,
+            'reply_to_message_id' => $rid,
+            'reply_to'            => ($rid && isset($reply_map[$rid])) ? $reply_map[$rid] : null,
         ];
 
         $this->response(true, 'Message updated successfully', [
@@ -1675,7 +1681,7 @@ class Api extends CI_Controller
 
     /**
      * POST api/delete_message
-     * Deletes a message either for everyone (sender only) or for me.
+     * Deletes a direct or group message either for everyone or for me.
      * Parameters: message_id (int), delete_type ('everyone' | 'me')
      */
     public function delete_message()
@@ -1695,7 +1701,58 @@ class Api extends CI_Controller
             $this->response(false, 'Message not found', null, 404);
         }
 
-        $is_sender   = ((int)$msg['sender_id'] === $my_id);
+        $is_sender = ((int)$msg['sender_id'] === $my_id);
+
+        if (!empty($msg['group_id'])) {
+            $membership = $this->db->where('group_id', (int)$msg['group_id'])
+                ->where('user_id', $my_id)
+                ->where('status', 'active')
+                ->get('group_members')
+                ->row_array();
+            if (!$membership) {
+                $this->response(false, 'Access denied', null, 403);
+            }
+            $is_group_admin = ($membership['role'] === 'admin');
+
+            if ($delete_type === 'everyone') {
+                if (!$is_sender && !$is_group_admin) {
+                    $this->response(false, 'Only the sender or a group admin can delete a message for everyone', null, 403);
+                }
+
+                $this->db->where('id', $message_id)->update('messages', [
+                    'is_deleted'   => 1,
+                    'message_text' => 'This message was deleted',
+                    'media_url'    => null,
+                    'media_size'   => 0
+                ]);
+
+                $this->response(true, 'Message deleted for everyone', [
+                    'message_id'  => $message_id,
+                    'group_id'    => (int)$msg['group_id'],
+                    'delete_type' => 'everyone'
+                ], 200);
+            } else {
+                $existing = $this->db->where('user_id', $my_id)
+                    ->where('message_id', $message_id)
+                    ->get('deleted_group_messages')
+                    ->row_array();
+                if (!$existing) {
+                    $this->db->insert('deleted_group_messages', [
+                        'user_id'    => $my_id,
+                        'message_id' => $message_id,
+                        'created_at' => date('Y-m-d H:i:s'),
+                    ]);
+                }
+
+                $this->response(true, 'Message deleted for you', [
+                    'message_id'  => $message_id,
+                    'group_id'    => (int)$msg['group_id'],
+                    'delete_type' => 'me'
+                ], 200);
+            }
+            return;
+        }
+
         $is_receiver = ((int)$msg['receiver_id'] === $my_id);
 
         if (!$is_sender && !$is_receiver) {
@@ -1759,7 +1816,8 @@ class Api extends CI_Controller
      */
     public function user_status()
     {
-        $this->authenticate();
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
         $other_user_id = (int)$this->get_input('other_user_id');
 
         if (empty($other_user_id)) {
@@ -1782,10 +1840,22 @@ class Api extends CI_Controller
             }
         }
 
+        $is_typing = false;
+        if ($this->db->table_exists('typing_status')) {
+            $typingRow = $this->db->where('user_id', $other_user_id)
+                ->where('chat_type', 'direct')
+                ->where('target_id', $my_id)
+                ->where('updated_at >=', date('Y-m-d H:i:s', time() - 5))
+                ->get('typing_status')
+                ->row_array();
+            $is_typing = !empty($typingRow);
+        }
+
         $this->response(true, 'User status retrieved successfully', [
             'user_id'   => (int)$target['id'],
             'is_online' => $is_online,
-            'last_seen' => $target['last_seen']
+            'last_seen' => $target['last_seen'],
+            'is_typing' => $is_typing
         ], 200);
     }
 
@@ -2062,10 +2132,48 @@ class Api extends CI_Controller
 
         $rows = $this->db->query($sql, [$my_id])->result_array();
 
+        $archivedGroupIds = [];
+        if ($this->db->table_exists('archived_chats')) {
+            $archRows = $this->db->select('target_id')
+                ->where('user_id', $my_id)
+                ->where('chat_type', 'group')
+                ->get('archived_chats')
+                ->result_array();
+            foreach ($archRows as $ar) {
+                $archivedGroupIds[(int)$ar['target_id']] = true;
+            }
+        }
+
+        $mutedGroupIds = [];
+        if ($this->db->table_exists('chat_mutes')) {
+            $muteRows = $this->db->select('target_id')
+                ->where('user_id', $my_id)
+                ->where('chat_type', 'group')
+                ->get('chat_mutes')
+                ->result_array();
+            foreach ($muteRows as $mr) {
+                $mutedGroupIds[(int)$mr['target_id']] = true;
+            }
+        }
+
+        $clearedGroupMap = [];
+        if ($this->db->table_exists('cleared_chats')) {
+            $clrRows = $this->db->select('target_id, cleared_before_id')
+                ->where('user_id', $my_id)
+                ->where('chat_type', 'group')
+                ->get('cleared_chats')
+                ->result_array();
+            foreach ($clrRows as $cr) {
+                $clearedGroupMap[(int)$cr['target_id']] = (int)$cr['cleared_before_id'];
+            }
+        }
+
         $groups = [];
         foreach ($rows as $r) {
-            $last_msg = null;
-            if (!empty($r['last_msg_id'])) {
+            $gid           = (int)$r['group_id'];
+            $clearedBefore = $clearedGroupMap[$gid] ?? 0;
+            $last_msg      = null;
+            if (!empty($r['last_msg_id']) && (int)$r['last_msg_id'] > $clearedBefore) {
                 $last_msg = [
                     'id'           => (int)$r['last_msg_id'],
                     'sender_id'    => (int)$r['last_msg_sender_id'],
@@ -2077,8 +2185,8 @@ class Api extends CI_Controller
             }
 
             $groups[] = [
-                'id'                     => (int)$r['group_id'],
-                'group_id'               => (int)$r['group_id'],
+                'id'                     => $gid,
+                'group_id'               => $gid,
                 'title'                  => $r['title'],
                 'description'            => $r['description'] ?: '',
                 'icon'                   => $r['icon'] ?: '',
@@ -2086,7 +2194,9 @@ class Api extends CI_Controller
                 'my_role'                => $r['my_role'],
                 'member_count'           => (int)$r['member_count'],
                 'pending_requests_count' => ($r['my_role'] === 'admin') ? (int)$r['pending_requests_count'] : 0,
-                'unread_count'           => (int)$r['unread_count'],
+                'unread_count'           => ($clearedBefore > 0 && (int)($r['last_msg_id'] ?? 0) <= $clearedBefore) ? 0 : (int)$r['unread_count'],
+                'is_archived'            => isset($archivedGroupIds[$gid]),
+                'is_muted'               => isset($mutedGroupIds[$gid]),
                 'last_message'           => $last_msg,
                 'updated_at'             => $r['updated_at']
             ];
@@ -2175,10 +2285,12 @@ class Api extends CI_Controller
      */
     public function send_group_message()
     {
+        $this->ensure_schema();
         $current_user = $this->authenticate();
         $sender_id    = (int)$current_user['id'];
         $group_id     = (int)$this->get_input('group_id');
         $message_text = trim((string)$this->get_input('message_text'));
+        $reply_to_id  = (int)$this->get_input('reply_to_message_id', 0);
 
         if (empty($group_id)) {
             $this->response(false, 'group_id is required', null, 422);
@@ -2203,22 +2315,33 @@ class Api extends CI_Controller
             $this->response(false, 'Group not found', null, 404);
         }
 
+        $valid_reply_id = null;
+        if ($reply_to_id > 0) {
+            $ref = $this->db->where('id', $reply_to_id)->where('group_id', $group_id)->get('messages')->row_array();
+            if ($ref) {
+                $valid_reply_id = (int)$ref['id'];
+            }
+        }
+
         $now = date('Y-m-d H:i:s');
 
         $this->db->trans_start();
 
         $msg_data = [
-            'conversation_id' => null,
-            'group_id'        => $group_id,
-            'sender_id'       => $sender_id,
-            'receiver_id'     => null,
-            'message_type'    => 'text',
-            'message_text'    => $message_text,
-            'media_url'       => null,
-            'media_size'      => 0,
-            'status'          => 'sent',
-            'created_at'      => $now
+            'conversation_id'     => null,
+            'group_id'            => $group_id,
+            'sender_id'           => $sender_id,
+            'receiver_id'         => null,
+            'message_type'        => 'text',
+            'message_text'        => $message_text,
+            'media_url'           => null,
+            'media_size'          => 0,
+            'status'              => 'sent',
+            'created_at'          => $now
         ];
+        if ($this->db->field_exists('reply_to_message_id', 'messages')) {
+            $msg_data['reply_to_message_id'] = $valid_reply_id;
+        }
         $this->db->insert('messages', $msg_data);
         $message_id = (int)$this->db->insert_id();
 
@@ -2235,17 +2358,26 @@ class Api extends CI_Controller
                 'last_read_message_id' => $message_id
             ]);
 
+        if ($this->db->table_exists('typing_status')) {
+            $this->db->where('user_id', $sender_id)
+                ->where('chat_type', 'group')
+                ->where('target_id', $group_id)
+                ->delete('typing_status');
+        }
+
         $this->db->trans_complete();
 
         if ($this->db->trans_status() === FALSE) {
             $this->response(false, 'Failed to save group message', null, 500);
         }
 
-        $msg_data['id'] = $message_id;
+        $reply_map = $valid_reply_id ? $this->format_reply_map([$valid_reply_id]) : [];
+        $msg_data['id']            = $message_id;
         $msg_data['sender_name']   = $current_user['name'];
         $msg_data['sender_avatar'] = !empty($current_user['profile_image']) ? $current_user['profile_image'] : '';
         $msg_data['is_edited']     = false;
         $msg_data['is_deleted']    = false;
+        $msg_data['reply_to']      = ($valid_reply_id && isset($reply_map[$valid_reply_id])) ? $reply_map[$valid_reply_id] : null;
 
         // Broadcast FCM to all other active members
         $this->broadcast_group_fcm($group_id, $sender_id, $group['title'], $current_user['name'] . ': ' . $message_text, [
@@ -2271,10 +2403,12 @@ class Api extends CI_Controller
      */
     public function send_group_media()
     {
+        $this->ensure_schema();
         $current_user = $this->authenticate();
         $sender_id    = (int)$current_user['id'];
         $group_id     = (int)$this->get_input('group_id');
         $caption      = trim((string)$this->get_input('caption', ''));
+        $reply_to_id  = (int)$this->get_input('reply_to_message_id', 0);
 
         if (empty($group_id)) {
             $this->response(false, 'group_id is required', null, 422);
@@ -2295,7 +2429,13 @@ class Api extends CI_Controller
             $this->response(false, 'Group not found', null, 404);
         }
 
-        if (!isset($_FILES['file']) || $_FILES['file']['error'] !== UPLOAD_ERR_OK) {
+        if (!isset($_FILES['file'])) {
+            $this->response(false, 'Media file is required', null, 422);
+        }
+        if ($_FILES['file']['error'] === UPLOAD_ERR_INI_SIZE || $_FILES['file']['error'] === UPLOAD_ERR_FORM_SIZE) {
+            $this->response(false, 'File size exceeds 2 MB limit', null, 413);
+        }
+        if ($_FILES['file']['error'] !== UPLOAD_ERR_OK) {
             $this->response(false, 'Media file is required', null, 422);
         }
 
@@ -2309,14 +2449,17 @@ class Api extends CI_Controller
 
         $allowed_images = ['jpg', 'jpeg', 'png', 'webp'];
         $allowed_videos = ['mp4'];
+        $allowed_audio  = ['m4a', 'aac', 'mp3', '3gp', 'ogg'];
         $msg_type       = null;
 
-        if (in_array($ext, $allowed_images)) {
+        if (in_array($ext, $allowed_images, true)) {
             $msg_type = 'image';
-        } elseif (in_array($ext, $allowed_videos)) {
+        } elseif (in_array($ext, $allowed_videos, true)) {
             $msg_type = 'video';
+        } elseif (in_array($ext, $allowed_audio, true)) {
+            $msg_type = 'audio';
         } else {
-            $this->response(false, 'Unsupported file type. Allowed: jpg, jpeg, png, webp, mp4', null, 415);
+            $this->response(false, 'Unsupported file type. Allowed: jpg, png, webp, mp4, m4a, aac, mp3', null, 415);
         }
 
         $target_dir = FCPATH . self::UPLOAD_CHAT_DIR;
@@ -2332,22 +2475,33 @@ class Api extends CI_Controller
             $this->response(false, 'Failed to save uploaded file', null, 500);
         }
 
+        $valid_reply_id = null;
+        if ($reply_to_id > 0) {
+            $ref = $this->db->where('id', $reply_to_id)->where('group_id', $group_id)->get('messages')->row_array();
+            if ($ref) {
+                $valid_reply_id = (int)$ref['id'];
+            }
+        }
+
         $now = date('Y-m-d H:i:s');
 
         $this->db->trans_start();
 
         $msg_data = [
-            'conversation_id' => null,
-            'group_id'        => $group_id,
-            'sender_id'       => $sender_id,
-            'receiver_id'     => null,
-            'message_type'    => $msg_type,
-            'message_text'    => $caption !== '' ? $caption : null,
-            'media_url'       => $rel_media_url,
-            'media_size'      => $file_size,
-            'status'          => 'sent',
-            'created_at'      => $now
+            'conversation_id'     => null,
+            'group_id'            => $group_id,
+            'sender_id'           => $sender_id,
+            'receiver_id'         => null,
+            'message_type'        => $msg_type,
+            'message_text'        => $caption !== '' ? $caption : null,
+            'media_url'           => $rel_media_url,
+            'media_size'          => $file_size,
+            'status'              => 'sent',
+            'created_at'          => $now
         ];
+        if ($this->db->field_exists('reply_to_message_id', 'messages')) {
+            $msg_data['reply_to_message_id'] = $valid_reply_id;
+        }
         $this->db->insert('messages', $msg_data);
         $message_id = (int)$this->db->insert_id();
 
@@ -2368,13 +2522,21 @@ class Api extends CI_Controller
             $this->response(false, 'Failed to record media message', null, 500);
         }
 
-        $msg_data['id'] = $message_id;
+        $reply_map = $valid_reply_id ? $this->format_reply_map([$valid_reply_id]) : [];
+        $msg_data['id']            = $message_id;
         $msg_data['sender_name']   = $current_user['name'];
         $msg_data['sender_avatar'] = !empty($current_user['profile_image']) ? $current_user['profile_image'] : '';
         $msg_data['is_edited']     = false;
         $msg_data['is_deleted']    = false;
+        $msg_data['reply_to']      = ($valid_reply_id && isset($reply_map[$valid_reply_id])) ? $reply_map[$valid_reply_id] : null;
 
-        $push_body = ($msg_type === 'image') ? '📷 Photo' : '🎥 Video';
+        if ($msg_type === 'image') {
+            $push_body = '📷 Photo';
+        } elseif ($msg_type === 'audio') {
+            $push_body = '🎤 Voice message';
+        } else {
+            $push_body = '🎥 Video';
+        }
         if (!empty($caption)) {
             $push_body .= ': ' . $caption;
         }
@@ -2423,10 +2585,37 @@ class Api extends CI_Controller
             $this->response(false, 'Access denied. You are not an active member of this group.', null, 403);
         }
 
+        $cleared_before_id = 0;
+        if ($this->db->table_exists('cleared_chats')) {
+            $clr = $this->db->where('user_id', $my_id)
+                ->where('chat_type', 'group')
+                ->where('target_id', $group_id)
+                ->get('cleared_chats')
+                ->row_array();
+            if ($clr) {
+                $cleared_before_id = (int)$clr['cleared_before_id'];
+            }
+        }
+
+        $deleted_for_me_ids = [];
+        if ($this->db->table_exists('deleted_group_messages')) {
+            $delRows = $this->db->select('message_id')
+                ->where('user_id', $my_id)
+                ->get('deleted_group_messages')
+                ->result_array();
+            foreach ($delRows as $dr) {
+                $deleted_for_me_ids[(int)$dr['message_id']] = true;
+            }
+        }
+
         $this->db->select('m.*, u.name AS sender_name, u.username AS sender_username, u.profile_image AS sender_avatar')
             ->from('messages m')
             ->join('users u', 'u.id = m.sender_id', 'inner')
             ->where('m.group_id', $group_id);
+
+        if ($cleared_before_id > 0) {
+            $this->db->where('m.id >', $cleared_before_id);
+        }
 
         if ($after_id > 0) {
             $this->db->where('m.id >', $after_id);
@@ -2443,27 +2632,58 @@ class Api extends CI_Controller
             $messages = array_reverse($messages);
         }
 
-        // Filter soft-deleted messages
+        $reply_ids = [];
+        foreach ($messages as $rm) {
+            if (!empty($rm['reply_to_message_id'])) {
+                $reply_ids[] = (int)$rm['reply_to_message_id'];
+            }
+        }
+        $reply_map = $this->format_reply_map($reply_ids);
+
+        // Filter soft-deleted & delete-for-me messages
         $clean_msgs = [];
         foreach ($messages as $m) {
+            $mid = (int)$m['id'];
+            if (isset($deleted_for_me_ids[$mid])) {
+                continue;
+            }
             $is_del = !empty($m['is_deleted']) && $m['is_deleted'] != '0';
             $is_edt = !empty($m['is_edited']) && $m['is_edited'] != '0' && !$is_del;
+            $rid    = !empty($m['reply_to_message_id']) ? (int)$m['reply_to_message_id'] : null;
             $clean_msgs[] = [
-                'id'              => (int)$m['id'],
-                'group_id'        => (int)$m['group_id'],
-                'sender_id'       => (int)$m['sender_id'],
-                'sender_name'     => $m['sender_name'],
-                'sender_username' => $m['sender_username'] ?? null,
-                'sender_avatar'   => $m['sender_avatar'] ?: '',
-                'message_type'    => $m['message_type'],
-                'message_text'    => $is_del ? 'This message was deleted' : $m['message_text'],
-                'media_url'       => $is_del ? null : $m['media_url'],
-                'media_size'      => (int)($m['media_size'] ?? 0),
-                'status'          => $m['status'],
-                'is_edited'       => (bool)$is_edt,
-                'is_deleted'      => (bool)$is_del,
-                'created_at'      => $m['created_at']
+                'id'                  => $mid,
+                'group_id'            => (int)$m['group_id'],
+                'sender_id'           => (int)$m['sender_id'],
+                'sender_name'         => $m['sender_name'],
+                'sender_username'     => $m['sender_username'] ?? null,
+                'sender_avatar'       => $m['sender_avatar'] ?: '',
+                'message_type'        => $m['message_type'],
+                'message_text'        => $is_del ? 'This message was deleted' : $m['message_text'],
+                'media_url'           => $is_del ? null : $m['media_url'],
+                'media_size'          => (int)($m['media_size'] ?? 0),
+                'status'              => $m['status'],
+                'is_edited'           => (bool)$is_edt,
+                'is_deleted'          => (bool)$is_del,
+                'reply_to_message_id' => $rid,
+                'reply_to'            => ($rid && isset($reply_map[$rid])) ? $reply_map[$rid] : null,
+                'created_at'          => $m['created_at']
             ];
+        }
+
+        $typing_users = [];
+        if ($this->db->table_exists('typing_status')) {
+            $typing_rows = $this->db->select('u.id, u.name')
+                ->from('typing_status ts')
+                ->join('users u', 'u.id = ts.user_id', 'inner')
+                ->where('ts.chat_type', 'group')
+                ->where('ts.target_id', $group_id)
+                ->where('ts.user_id !=', $my_id)
+                ->where('ts.updated_at >=', date('Y-m-d H:i:s', time() - 5))
+                ->get()
+                ->result_array();
+            foreach ($typing_rows as $tr) {
+                $typing_users[] = ['id' => (int)$tr['id'], 'name' => $tr['name']];
+            }
         }
 
         // Auto mark as read
@@ -2479,8 +2699,9 @@ class Api extends CI_Controller
         }
 
         $this->response(true, 'Group messages retrieved successfully', [
-            'group_id' => $group_id,
-            'messages' => $clean_msgs
+            'group_id'     => $group_id,
+            'messages'     => $clean_msgs,
+            'typing_users' => $typing_users
         ], 200);
     }
 
@@ -2968,6 +3189,12 @@ class Api extends CI_Controller
             $this->response(false, 'Receiver not found', null, 404);
         }
 
+        // Block gate
+        $block = $this->get_block_status($my_id, $receiver_id);
+        if ($block['either_blocked']) {
+            $this->response(false, 'Cannot start a call because one of you has blocked the other', null, 403);
+        }
+
         // Instagram-style connection gate: request must be accepted before calling
         if (!$this->are_users_connected($my_id, $receiver_id)) {
             $this->response(false, 'Connection request must be accepted before starting a call', null, 403);
@@ -3060,12 +3287,13 @@ class Api extends CI_Controller
             $call_label,
             "{$current_user['name']} is calling...",
             [
-                'type'          => 'incoming_call',
-                'call_id'       => (string)$call_id,
-                'caller_id'     => (string)$my_id,
-                'caller_name'   => (string)$current_user['name'],
-                'caller_avatar' => (string)$caller_avatar,
-                'call_type'     => (string)$call_type
+                'type'            => 'incoming_call',
+                'call_id'         => (string)$call_id,
+                'caller_id'       => (string)$my_id,
+                'caller_name'     => (string)$current_user['name'],
+                'caller_username' => (string)($current_user['username'] ?? ''),
+                'caller_avatar'   => (string)$caller_avatar,
+                'call_type'       => (string)$call_type
             ]
         );
 
@@ -3186,13 +3414,22 @@ class Api extends CI_Controller
             0
         );
 
-        // Notify other user via FCM so their ringing or active call UI closes immediately
+        // Notify other user via FCM so their ringing or active call UI/notification updates immediately
         $other_user_id = ((int)$call['caller_id'] === $my_id) ? (int)$call['receiver_id'] : (int)$call['caller_id'];
+        $caller_user = ((int)$call['caller_id'] === $my_id)
+            ? $current_user
+            : ($this->db->where('id', (int)$call['caller_id'])->get('users')->row_array() ?: []);
+        $caller_avatar = !empty($caller_user['profile_image']) ? $this->get_full_url($caller_user['profile_image']) : '';
         $this->send_fcm_notification($other_user_id, 'Call Status', "Call {$final_status}", [
-            'type'       => 'call_rejected',
-            'call_id'    => (string)$call_id,
-            'reason'     => (string)$final_status,
-            'by_user_id' => (string)$my_id
+            'type'            => 'call_rejected',
+            'call_id'         => (string)$call_id,
+            'reason'          => (string)$final_status,
+            'by_user_id'      => (string)$my_id,
+            'caller_id'       => (string)$call['caller_id'],
+            'caller_name'     => (string)($caller_user['name'] ?? 'Contact'),
+            'caller_username' => (string)($caller_user['username'] ?? ''),
+            'caller_avatar'   => (string)$caller_avatar,
+            'call_type'       => (string)($call['call_type'] ?? 'audio')
         ]);
 
         $this->response(true, "Call marked as {$final_status}", [
@@ -3313,6 +3550,19 @@ class Api extends CI_Controller
                     0
                 );
                 $call['status'] = 'missed';
+                $caller_user = $this->db->where('id', (int)$call['caller_id'])->get('users')->row_array() ?: [];
+                $caller_avatar = !empty($caller_user['profile_image']) ? $this->get_full_url($caller_user['profile_image']) : '';
+                $this->send_fcm_notification((int)$call['receiver_id'], 'Missed Call', 'Missed call', [
+                    'type'            => 'call_rejected',
+                    'call_id'         => (string)$call_id,
+                    'reason'          => 'missed',
+                    'by_user_id'      => (string)$call['caller_id'],
+                    'caller_id'       => (string)$call['caller_id'],
+                    'caller_name'     => (string)($caller_user['name'] ?? 'Contact'),
+                    'caller_username' => (string)($caller_user['username'] ?? ''),
+                    'caller_avatar'   => (string)$caller_avatar,
+                    'call_type'       => (string)($call['call_type'] ?? 'audio')
+                ]);
             }
         }
 
@@ -3462,9 +3712,10 @@ class Api extends CI_Controller
     {
         $current_user = $this->authenticate();
         $my_id        = (int)$current_user['id'];
-        $limit        = min(50, max(1, (int)($this->get_input('limit') ?: 20)));
+        $limit        = min(50, max(1, (int)($this->get_input('limit') ?: 25)));
         $offset       = max(0, (int)($this->get_input('offset') ?: 0));
 
+        // Fetch 1-to-1 calls (both outgoing & received)
         $sql = "SELECT c.*,
                        caller.name AS caller_name, caller.username AS caller_username, caller.profile_image AS caller_image,
                        receiver.name AS receiver_name, receiver.username AS receiver_username, receiver.profile_image AS receiver_image
@@ -3472,7 +3723,7 @@ class Api extends CI_Controller
                 INNER JOIN users caller ON caller.id = c.caller_id
                 INNER JOIN users receiver ON receiver.id = c.receiver_id
                 WHERE c.caller_id = ? OR c.receiver_id = ?
-                ORDER BY c.created_at DESC
+                ORDER BY c.id DESC
                 LIMIT ? OFFSET ?";
 
         $rows = $this->db->query($sql, [$my_id, $my_id, $limit, $offset])->result_array();
@@ -3486,7 +3737,9 @@ class Api extends CI_Controller
             $partner_image = $is_outgoing ? $r['receiver_image'] : $r['caller_image'];
 
             $calls[] = [
-                'id'               => (int)$r['id'],
+                'id'               => 'call_' . (int)$r['id'],
+                'raw_id'           => (int)$r['id'],
+                'is_group'         => false,
                 'call_type'        => $r['call_type'],
                 'direction'        => $is_outgoing ? 'outgoing' : 'incoming',
                 'status'           => $r['status'],
@@ -3501,6 +3754,67 @@ class Api extends CI_Controller
                 'ended_at'         => $r['ended_at'],
                 'created_at'       => $r['created_at']
             ];
+        }
+
+        // Also include group calls where user initiated or participated (received / joined / missed)
+        if ($offset === 0 && $this->db->table_exists('group_calls') && $this->db->table_exists('group_call_participants')) {
+            $gsql = "SELECT gc.id AS group_call_id, gc.group_id, gc.initiator_id, gc.call_type, gc.status AS call_status,
+                            gc.created_at, gc.ended_at,
+                            g.title AS group_title, g.icon AS group_icon,
+                            gcp.status AS my_status, gcp.joined_at, gcp.left_at,
+                            init_u.name AS initiator_name
+                     FROM `group_call_participants` gcp
+                     INNER JOIN `group_calls` gc ON gc.id = gcp.group_call_id
+                     INNER JOIN `groups` g ON g.id = gc.group_id
+                     LEFT JOIN `users` init_u ON init_u.id = gc.initiator_id
+                     WHERE gcp.user_id = ?
+                     ORDER BY gc.id DESC
+                     LIMIT 25";
+            $grows = $this->db->query($gsql, [$my_id])->result_array();
+            foreach ($grows as $gr) {
+                $is_out = ((int)$gr['initiator_id'] === $my_id);
+                $my_status = $gr['my_status'];
+                $log_status = 'ended';
+                if ($my_status === 'declined') {
+                    $log_status = 'rejected';
+                } elseif (empty($gr['joined_at']) && !$is_out) {
+                    $log_status = 'missed';
+                }
+                $dur = 0;
+                if (!empty($gr['joined_at'])) {
+                    $end_ts = !empty($gr['left_at']) ? strtotime($gr['left_at']) : (!empty($gr['ended_at']) ? strtotime($gr['ended_at']) : time());
+                    $dur = max(0, $end_ts - strtotime($gr['joined_at']));
+                }
+
+                $calls[] = [
+                    'id'               => 'gcall_' . (int)$gr['group_call_id'],
+                    'raw_id'           => (int)$gr['group_call_id'],
+                    'is_group'         => true,
+                    'call_type'        => $gr['call_type'],
+                    'direction'        => $is_out ? 'outgoing' : 'incoming',
+                    'status'           => $log_status,
+                    'duration_seconds' => (int)$dur,
+                    'group'            => [
+                        'id'       => (int)$gr['group_id'],
+                        'group_id' => (int)$gr['group_id'],
+                        'title'    => $gr['group_title'] ?: 'Group Call',
+                        'icon'     => !empty($gr['group_icon']) ? $this->get_full_url($gr['group_icon']) : null,
+                    ],
+                    'partner'          => [
+                        'id'            => (int)$gr['group_id'],
+                        'name'          => ($gr['group_title'] ?: 'Group Call') . ($is_out ? '' : ' • ' . ($gr['initiator_name'] ?: 'Member')),
+                        'profile_image' => !empty($gr['group_icon']) ? $this->get_full_url($gr['group_icon']) : null,
+                    ],
+                    'started_at'       => $gr['joined_at'],
+                    'ended_at'         => $gr['ended_at'],
+                    'created_at'       => $gr['created_at']
+                ];
+            }
+
+            usort($calls, function ($a, $b) {
+                return strcmp((string)($b['created_at'] ?? ''), (string)($a['created_at'] ?? ''));
+            });
+            $calls = array_slice($calls, 0, $limit);
         }
 
         $this->response(true, 'Call logs retrieved', [
@@ -3651,6 +3965,17 @@ class Api extends CI_Controller
                 ->get('group_members')
                 ->result_array();
 
+            if (empty($other_members)) {
+                $this->db->where('id', $group_call_id)->update('group_calls', [
+                    'status'   => 'ended',
+                    'ended_at' => $now
+                ]);
+                $this->db->where('group_call_id', $group_call_id)
+                    ->where('user_id', $my_id)
+                    ->update('group_call_participants', ['status' => 'left', 'left_at' => $now, 'updated_at' => $now]);
+                $this->response(false, 'Add at least one other member to start a group call', null, 400);
+            }
+
             $group_icon = !empty($group['icon']) ? $this->get_full_url($group['icon']) : '';
             $call_label = ($call_type === 'video') ? 'Incoming Group Video Call' : 'Incoming Group Voice Call';
 
@@ -3786,15 +4111,50 @@ class Api extends CI_Controller
         }
 
         if (count($joined) === 0) {
+            $ringing_peers = $this->db->select('user_id')
+                ->where('group_call_id', $group_call_id)
+                ->where('status', 'ringing')
+                ->where('user_id !=', $my_id)
+                ->get('group_call_participants')
+                ->result_array();
+
             $this->db->where('id', $group_call_id)->update('group_calls', [
                 'status'   => 'ended',
                 'ended_at' => $now
             ]);
+            // Stop any remaining unanswered ringing invites
+            $this->db->where('group_call_id', $group_call_id)
+                ->where('status', 'ringing')
+                ->update('group_call_participants', ['status' => 'left', 'left_at' => $now, 'updated_at' => $now]);
+
+            foreach ($ringing_peers as $rp) {
+                $this->send_fcm_notification((int)$rp['user_id'], 'Group Call Ended', 'Group call ended', [
+                    'type'          => 'group_call_ended',
+                    'group_call_id' => (string)$group_call_id
+                ]);
+            }
+        } else {
+            // Check how many are still ringing; if only 1 joined person remains and nobody else is ringing, end call automatically
+            $ringing_count = (int)$this->db->where('group_call_id', $group_call_id)
+                ->where('status', 'ringing')
+                ->count_all_results('group_call_participants');
+
+            if (count($joined) <= 1 && $ringing_count === 0) {
+                $this->db->where('id', $group_call_id)->update('group_calls', [
+                    'status'   => 'ended',
+                    'ended_at' => $now
+                ]);
+                $this->db->where('group_call_id', $group_call_id)
+                    ->where('status', 'joined')
+                    ->update('group_call_participants', ['status' => 'left', 'left_at' => $now, 'updated_at' => $now]);
+            }
         }
+
+        $gc_now = $this->db->select('status')->where('id', $group_call_id)->get('group_calls')->row_array();
 
         $this->response(true, "Group call {$final_state}", [
             'group_call_id' => $group_call_id,
-            'status'        => count($joined) === 0 ? 'ended' : 'active'
+            'status'        => ($gc_now && $gc_now['status'] === 'ended') ? 'ended' : 'active'
         ], 200);
     }
 
@@ -3835,16 +4195,27 @@ class Api extends CI_Controller
         ", [$group_call_id]);
 
         $participants = $this->get_group_call_participants_list($group_call_id);
-        $joined_count = 0;
+        $joined_count  = 0;
+        $ringing_count = 0;
         foreach ($participants as $p) {
             if ($p['status'] === 'joined') $joined_count++;
+            elseif ($p['status'] === 'ringing') $ringing_count++;
         }
 
-        if ($gc['status'] === 'active' && $joined_count === 0) {
+        // End group call automatically when 0 remain OR only 1 joined person remains with nobody still ringing
+        if ($gc['status'] === 'active' && ($joined_count === 0 || ($joined_count <= 1 && $ringing_count === 0))) {
+            $now = date('Y-m-d H:i:s');
             $this->db->where('id', $group_call_id)->update('group_calls', [
                 'status'   => 'ended',
-                'ended_at' => date('Y-m-d H:i:s')
+                'ended_at' => $now
             ]);
+            $this->db->where('group_call_id', $group_call_id)
+                ->where('status', 'joined')
+                ->update('group_call_participants', [
+                    'status'     => 'left',
+                    'left_at'    => $now,
+                    'updated_at' => $now
+                ]);
             $gc['status'] = 'ended';
         }
 
@@ -4048,6 +4419,23 @@ class Api extends CI_Controller
             }
 
             $user_ids = array_column($members, 'user_id');
+
+            // Skip message notifications for members who muted this group (calls still ring)
+            if (($data['type'] ?? '') === 'group_chat' && $this->db->table_exists('chat_mutes')) {
+                $muted_rows = $this->db->select('user_id')
+                    ->where('chat_type', 'group')
+                    ->where('target_id', (int)$group_id)
+                    ->where_in('user_id', $user_ids)
+                    ->get('chat_mutes')
+                    ->result_array();
+                $muted_ids = array_map('intval', array_column($muted_rows, 'user_id'));
+                if (!empty($muted_ids)) {
+                    $user_ids = array_values(array_diff(array_map('intval', $user_ids), $muted_ids));
+                }
+                if (empty($user_ids)) {
+                    return;
+                }
+            }
 
             $tokens = $this->db->select('id, user_id, fcm_token')
                 ->where_in('user_id', $user_ids)
@@ -4843,6 +5231,92 @@ class Api extends CI_Controller
                     INDEX `idx_gcs_target` (`group_call_id`, `target_user_id`, `id`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
             }
+
+            // 11. Ensure archived_chats table exists (per-user WhatsApp-style archive)
+            if (!$this->db->table_exists('archived_chats')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `archived_chats` (
+                    `id` INT(10) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    `user_id` INT(10) UNSIGNED NOT NULL,
+                    `chat_type` ENUM('direct', 'group') NOT NULL DEFAULT 'direct',
+                    `target_id` INT(10) UNSIGNED NOT NULL,
+                    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY `uniq_user_archive` (`user_id`, `chat_type`, `target_id`),
+                    INDEX `idx_archive_user` (`user_id`, `chat_type`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            }
+
+            // 12. Ensure reply_to_message_id on messages (isolated try so prior blocks cannot block it)
+            } catch (\Throwable $e) { log_message('error', 'Schema pre-12 exception: ' . $e->getMessage()); }
+            try {
+                if ($this->db->table_exists('messages')) {
+                    $msg_fields = $this->db->list_fields('messages');
+                    if (!in_array('reply_to_message_id', $msg_fields)) {
+                        $this->db->query("ALTER TABLE `messages` ADD COLUMN `reply_to_message_id` INT(10) UNSIGNED NULL DEFAULT NULL AFTER `media_size`, ADD INDEX `idx_msg_reply` (`reply_to_message_id`)");
+                    }
+                }
+            } catch (\Throwable $e) { log_message('error', 'Schema reply_to exception: ' . $e->getMessage()); }
+            try {
+
+            // 13. Ensure blocked_users table exists
+            if (!$this->db->table_exists('blocked_users')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `blocked_users` (
+                    `id` INT(10) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    `blocker_id` INT(10) UNSIGNED NOT NULL,
+                    `blocked_id` INT(10) UNSIGNED NOT NULL,
+                    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY `uniq_block_pair` (`blocker_id`, `blocked_id`),
+                    INDEX `idx_blocked_user` (`blocked_id`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            }
+
+            // 14. Ensure chat_mutes table exists
+            if (!$this->db->table_exists('chat_mutes')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `chat_mutes` (
+                    `id` INT(10) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    `user_id` INT(10) UNSIGNED NOT NULL,
+                    `chat_type` ENUM('direct', 'group') NOT NULL DEFAULT 'direct',
+                    `target_id` INT(10) UNSIGNED NOT NULL,
+                    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY `uniq_user_mute` (`user_id`, `chat_type`, `target_id`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            }
+
+            // 15. Ensure cleared_chats table exists
+            if (!$this->db->table_exists('cleared_chats')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `cleared_chats` (
+                    `id` INT(10) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    `user_id` INT(10) UNSIGNED NOT NULL,
+                    `chat_type` ENUM('direct', 'group') NOT NULL DEFAULT 'direct',
+                    `target_id` INT(10) UNSIGNED NOT NULL,
+                    `cleared_before_id` INT(10) UNSIGNED NOT NULL DEFAULT 0,
+                    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    UNIQUE KEY `uniq_user_clear` (`user_id`, `chat_type`, `target_id`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            }
+
+            // 16. Ensure typing_status table exists
+            if (!$this->db->table_exists('typing_status')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `typing_status` (
+                    `id` INT(10) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    `user_id` INT(10) UNSIGNED NOT NULL,
+                    `chat_type` ENUM('direct', 'group') NOT NULL DEFAULT 'direct',
+                    `target_id` INT(10) UNSIGNED NOT NULL,
+                    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY `uniq_typing_state` (`user_id`, `chat_type`, `target_id`),
+                    INDEX `idx_typing_lookup` (`chat_type`, `target_id`, `updated_at`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            }
+
+            // 17. Ensure deleted_group_messages table exists (delete for me in groups)
+            if (!$this->db->table_exists('deleted_group_messages')) {
+                $this->db->query("CREATE TABLE IF NOT EXISTS `deleted_group_messages` (
+                    `id` INT(10) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    `user_id` INT(10) UNSIGNED NOT NULL,
+                    `message_id` INT(10) UNSIGNED NOT NULL,
+                    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY `uniq_del_grp_msg` (`user_id`, `message_id`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+            }
         } catch (\Throwable $e) {
             log_message('error', 'Schema check exception: ' . $e->getMessage());
         }
@@ -5016,32 +5490,47 @@ class Api extends CI_Controller
 
             $url = 'https://fcm.googleapis.com/v1/projects/' . self::FCM_PROJECT_ID . '/messages:send';
 
-            $is_call = isset($string_data['type']) && in_array($string_data['type'], ['incoming_call', 'incoming_group_call']);
-            $channel_id = $is_call ? 'incoming_calls' : 'chat_messages';
+            $call_signal_types = ['incoming_call', 'incoming_group_call', 'call_accepted', 'call_rejected', 'call_ended', 'group_call_ended'];
+            $is_call_signal = isset($string_data['type']) && in_array($string_data['type'], $call_signal_types, true);
 
             foreach ($tokens as $t) {
                 $fcm_token = $t['fcm_token'];
-                $payload = [
-                    'message' => [
-                        'token'        => $fcm_token,
-                        'notification' => [
-                            'title' => (string)$title,
-                            'body'  => (string)$body
-                        ],
-                        'data'         => $string_data,
-                        'android'      => [
-                            'priority'     => 'HIGH',
-                            'notification' => [
-                                'channel_id'              => $channel_id,
-                                'sound'                   => 'default',
-                                'default_sound'           => true,
-                                'default_vibrate_timings' => true,
-                                'notification_priority'   => 'PRIORITY_MAX',
-                                'visibility'              => 'PUBLIC'
+                if ($is_call_signal) {
+                    // Send HIGH-priority data-only payload for calls so native CallPushReceiver
+                    // handles CallStyle Pickup/Decline/Missed notifications cleanly on Android
+                    $payload = [
+                        'message' => [
+                            'token'   => $fcm_token,
+                            'data'    => $string_data,
+                            'android' => [
+                                'priority' => 'HIGH',
+                                'ttl'      => '45s'
                             ]
                         ]
-                    ]
-                ];
+                    ];
+                } else {
+                    $payload = [
+                        'message' => [
+                            'token'        => $fcm_token,
+                            'notification' => [
+                                'title' => (string)$title,
+                                'body'  => (string)$body
+                            ],
+                            'data'         => $string_data,
+                            'android'      => [
+                                'priority'     => 'HIGH',
+                                'notification' => [
+                                    'channel_id'              => 'chat_messages',
+                                    'sound'                   => 'default',
+                                    'default_sound'           => true,
+                                    'default_vibrate_timings' => true,
+                                    'notification_priority'   => 'PRIORITY_MAX',
+                                    'visibility'              => 'PUBLIC'
+                                ]
+                            ]
+                        ]
+                    ];
+                }
 
                 $ch = curl_init($url);
                 curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
@@ -5118,32 +5607,47 @@ class Api extends CI_Controller
 
             $url = 'https://fcm.googleapis.com/v1/projects/' . self::FCM_PROJECT_ID . '/messages:send';
 
-            $is_call = isset($string_data['type']) && in_array($string_data['type'], ['incoming_call', 'incoming_group_call']);
-            $channel_id = $is_call ? 'incoming_calls' : 'chat_messages';
+            $call_signal_types = ['incoming_call', 'incoming_group_call', 'call_accepted', 'call_rejected', 'call_ended', 'group_call_ended'];
+            $is_call_signal = isset($string_data['type']) && in_array($string_data['type'], $call_signal_types, true);
 
             foreach ($tokens as $t) {
                 $fcm_token = $t['fcm_token'];
-                $payload = [
-                    'message' => [
-                        'token'        => $fcm_token,
-                        'notification' => [
-                            'title' => (string)$title,
-                            'body'  => (string)$body
-                        ],
-                        'data'         => $string_data,
-                        'android'      => [
-                            'priority'     => 'HIGH',
-                            'notification' => [
-                                'channel_id'              => $channel_id,
-                                'sound'                   => 'default',
-                                'default_sound'           => true,
-                                'default_vibrate_timings' => true,
-                                'notification_priority'   => 'PRIORITY_MAX',
-                                'visibility'              => 'PUBLIC'
+                if ($is_call_signal) {
+                    // Send HIGH-priority data-only payload for calls so native CallPushReceiver
+                    // handles CallStyle Pickup/Decline/Missed notifications cleanly on Android
+                    $payload = [
+                        'message' => [
+                            'token'   => $fcm_token,
+                            'data'    => $string_data,
+                            'android' => [
+                                'priority' => 'HIGH',
+                                'ttl'      => '45s'
                             ]
                         ]
-                    ]
-                ];
+                    ];
+                } else {
+                    $payload = [
+                        'message' => [
+                            'token'        => $fcm_token,
+                            'notification' => [
+                                'title' => (string)$title,
+                                'body'  => (string)$body
+                            ],
+                            'data'         => $string_data,
+                            'android'      => [
+                                'priority'     => 'HIGH',
+                                'notification' => [
+                                    'channel_id'              => 'chat_messages',
+                                    'sound'                   => 'default',
+                                    'default_sound'           => true,
+                                    'default_vibrate_timings' => true,
+                                    'notification_priority'   => 'PRIORITY_MAX',
+                                    'visibility'              => 'PUBLIC'
+                                ]
+                            ]
+                        ]
+                    ];
+                }
 
                 $ch = curl_init($url);
                 curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
@@ -5291,5 +5795,458 @@ class Api extends CI_Controller
         $this->response(true, 'Report submitted successfully. Our moderators will review it.', [
             'report_id' => $report_id,
         ], 201);
+    }
+
+    /**
+     * POST api/archive_chat
+     * Archives or unarchives a 1-to-1 conversation or group chat for the authenticated user.
+     */
+    public function archive_chat()
+    {
+        if (strtoupper($this->input->method()) !== 'POST') {
+            $this->response(false, 'Method not allowed', null, 405);
+        }
+
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+
+        $chat_type = trim((string)$this->get_input('chat_type'));
+        if (!in_array($chat_type, ['direct', 'group'], true)) {
+            $chat_type = 'direct';
+        }
+
+        $target_id = (int)$this->get_input('target_id');
+        if ($target_id <= 0 && $chat_type === 'direct') {
+            $target_id = (int)$this->get_input('conversation_id');
+        }
+        if ($target_id <= 0 && $chat_type === 'group') {
+            $target_id = (int)$this->get_input('group_id');
+        }
+
+        // Allow passing other_user_id as fallback for direct chats
+        if ($target_id <= 0 && $chat_type === 'direct') {
+            $other_id = (int)$this->get_input('other_user_id');
+            if ($other_id > 0) {
+                $u1 = min($my_id, $other_id);
+                $u2 = max($my_id, $other_id);
+                $conv = $this->db->where('user1_id', $u1)->where('user2_id', $u2)->get('conversations')->row_array();
+                if ($conv) {
+                    $target_id = (int)$conv['id'];
+                }
+            }
+        }
+
+        if ($target_id <= 0) {
+            $this->response(false, 'Valid target_id is required.', null, 422);
+        }
+
+        $rawArchived = $this->get_input('archived');
+        $shouldArchive = ($rawArchived === null)
+            ? true
+            : filter_var($rawArchived, FILTER_VALIDATE_BOOLEAN);
+
+        if ($shouldArchive) {
+            $existing = $this->db->where('user_id', $my_id)
+                ->where('chat_type', $chat_type)
+                ->where('target_id', $target_id)
+                ->get('archived_chats')
+                ->row_array();
+            if (!$existing) {
+                $this->db->insert('archived_chats', [
+                    'user_id'    => $my_id,
+                    'chat_type'  => $chat_type,
+                    'target_id'  => $target_id,
+                    'created_at' => date('Y-m-d H:i:s'),
+                ]);
+            }
+        } else {
+            $this->db->where('user_id', $my_id)
+                ->where('chat_type', $chat_type)
+                ->where('target_id', $target_id)
+                ->delete('archived_chats');
+        }
+
+        $this->response(true, $shouldArchive ? 'Chat archived.' : 'Chat unarchived.', [
+            'chat_type'   => $chat_type,
+            'target_id'   => $target_id,
+            'is_archived' => $shouldArchive,
+        ], 200);
+    }
+
+    /**
+     * Checks bidirectional user block status.
+     */
+    private function get_block_status($user_a, $user_b)
+    {
+        if (!$this->db->table_exists('blocked_users')) {
+            return ['blocked_by_me' => false, 'has_blocked_me' => false, 'either_blocked' => false];
+        }
+        $rows = $this->db->group_start()
+            ->group_start()->where('blocker_id', (int)$user_a)->where('blocked_id', (int)$user_b)->group_end()
+            ->or_group_start()->where('blocker_id', (int)$user_b)->where('blocked_id', (int)$user_a)->group_end()
+            ->group_end()
+            ->get('blocked_users')
+            ->result_array();
+
+        $blocked_by_me  = false;
+        $has_blocked_me = false;
+        foreach ($rows as $row) {
+            if ((int)$row['blocker_id'] === (int)$user_a) {
+                $blocked_by_me = true;
+            }
+            if ((int)$row['blocker_id'] === (int)$user_b) {
+                $has_blocked_me = true;
+            }
+        }
+        return [
+            'blocked_by_me'  => $blocked_by_me,
+            'has_blocked_me' => $has_blocked_me,
+            'either_blocked' => ($blocked_by_me || $has_blocked_me),
+        ];
+    }
+
+    /**
+     * Checks if a user muted message push notifications for a direct or group chat.
+     */
+    private function is_chat_muted($user_id, $chat_type, $target_id)
+    {
+        if (!$this->db->table_exists('chat_mutes') || (int)$target_id <= 0) {
+            return false;
+        }
+        $row = $this->db->where('user_id', (int)$user_id)
+            ->where('chat_type', $chat_type)
+            ->where('target_id', (int)$target_id)
+            ->get('chat_mutes')
+            ->row_array();
+        return !empty($row);
+    }
+
+    /**
+     * Resolves a map of quoted reply message snapshots keyed by message id.
+     */
+    private function format_reply_map(array $reply_ids)
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $reply_ids))));
+        if (empty($ids)) {
+            return [];
+        }
+        $rows = $this->db->select('m.id, m.sender_id, m.message_type, m.message_text, m.is_deleted, u.name AS sender_name')
+            ->from('messages m')
+            ->join('users u', 'u.id = m.sender_id', 'left')
+            ->where_in('m.id', $ids)
+            ->get()
+            ->result_array();
+
+        $map = [];
+        foreach ($rows as $r) {
+            $is_del = !empty($r['is_deleted']);
+            $map[(int)$r['id']] = [
+                'id'           => (int)$r['id'],
+                'sender_id'    => (int)$r['sender_id'],
+                'sender_name'  => $r['sender_name'] ?: 'User',
+                'message_type' => $r['message_type'],
+                'message_text' => $is_del ? 'This message was deleted' : ($r['message_text'] ?? ''),
+                'is_deleted'   => (bool)$is_del,
+            ];
+        }
+        return $map;
+    }
+
+    /**
+     * POST api/block_user
+     * Blocks or unblocks another user.
+     */
+    public function block_user()
+    {
+        $this->ensure_schema();
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+        $target_id    = (int)$this->get_input('target_user_id');
+        if ($target_id <= 0) {
+            $target_id = (int)$this->get_input('user_id');
+        }
+        $action = strtolower(trim((string)$this->get_input('action', 'block')));
+
+        if ($target_id <= 0 || $target_id === $my_id) {
+            $this->response(false, 'Valid target user is required.', null, 422);
+        }
+
+        if ($action === 'unblock') {
+            $this->db->where('blocker_id', $my_id)->where('blocked_id', $target_id)->delete('blocked_users');
+            $this->response(true, 'User unblocked.', [
+                'target_user_id'   => $target_id,
+                'is_blocked_by_me' => false,
+            ], 200);
+        } else {
+            $exists = $this->db->where('blocker_id', $my_id)->where('blocked_id', $target_id)->get('blocked_users')->row_array();
+            if (!$exists) {
+                $this->db->insert('blocked_users', [
+                    'blocker_id' => $my_id,
+                    'blocked_id' => $target_id,
+                    'created_at' => date('Y-m-d H:i:s'),
+                ]);
+            }
+            $this->response(true, 'User blocked.', [
+                'target_user_id'   => $target_id,
+                'is_blocked_by_me' => true,
+            ], 200);
+        }
+    }
+
+    /**
+     * POST api/unfriend
+     * Removes an accepted connection (or pending request) between two users.
+     */
+    public function unfriend()
+    {
+        $this->ensure_schema();
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+        $target_id    = (int)$this->get_input('target_user_id');
+        if ($target_id <= 0) {
+            $target_id = (int)$this->get_input('user_id');
+        }
+
+        if ($target_id <= 0 || $target_id === $my_id) {
+            $this->response(false, 'Valid target user is required.', null, 422);
+        }
+
+        $this->db->group_start()
+            ->group_start()->where('sender_id', $my_id)->where('receiver_id', $target_id)->group_end()
+            ->or_group_start()->where('sender_id', $target_id)->where('receiver_id', $my_id)->group_end()
+            ->group_end()
+            ->delete('friend_requests');
+
+        $this->response(true, 'Connection removed successfully.', [
+            'target_user_id'    => $target_id,
+            'connection_status' => 'none',
+        ], 200);
+    }
+
+    /**
+     * POST api/mute_chat
+     * Mutes or unmutes push notifications for a 1-to-1 or group chat.
+     */
+    public function mute_chat()
+    {
+        $this->ensure_schema();
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+
+        $chat_type = trim((string)$this->get_input('chat_type', 'direct'));
+        if (!in_array($chat_type, ['direct', 'group'], true)) {
+            $chat_type = 'direct';
+        }
+
+        $target_id = (int)$this->get_input('target_id');
+        if ($target_id <= 0 && $chat_type === 'direct') {
+            $target_id = (int)$this->get_input('conversation_id');
+        }
+        if ($target_id <= 0 && $chat_type === 'group') {
+            $target_id = (int)$this->get_input('group_id');
+        }
+        if ($target_id <= 0 && $chat_type === 'direct') {
+            $other_id = (int)$this->get_input('other_user_id');
+            if ($other_id > 0) {
+                $target_id = $this->get_or_create_conversation($my_id, $other_id);
+            }
+        }
+
+        if ($target_id <= 0) {
+            $this->response(false, 'Valid target_id is required.', null, 422);
+        }
+
+        $rawMuted = $this->get_input('muted');
+        $shouldMute = ($rawMuted === null) ? true : filter_var($rawMuted, FILTER_VALIDATE_BOOLEAN);
+
+        if ($shouldMute) {
+            $exists = $this->db->where('user_id', $my_id)->where('chat_type', $chat_type)->where('target_id', $target_id)->get('chat_mutes')->row_array();
+            if (!$exists) {
+                $this->db->insert('chat_mutes', [
+                    'user_id'    => $my_id,
+                    'chat_type'  => $chat_type,
+                    'target_id'  => $target_id,
+                    'created_at' => date('Y-m-d H:i:s'),
+                ]);
+            }
+        } else {
+            $this->db->where('user_id', $my_id)->where('chat_type', $chat_type)->where('target_id', $target_id)->delete('chat_mutes');
+        }
+
+        $this->response(true, $shouldMute ? 'Notifications muted.' : 'Notifications unmuted.', [
+            'chat_type' => $chat_type,
+            'target_id' => $target_id,
+            'is_muted'  => $shouldMute,
+        ], 200);
+    }
+
+    /**
+     * POST api/clear_chat
+     * Clears chat history locally for the authenticated user without affecting the other party.
+     */
+    public function clear_chat()
+    {
+        $this->ensure_schema();
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+
+        $chat_type = trim((string)$this->get_input('chat_type', 'direct'));
+        if (!in_array($chat_type, ['direct', 'group'], true)) {
+            $chat_type = 'direct';
+        }
+
+        $target_id = (int)$this->get_input('target_id');
+        if ($target_id <= 0 && $chat_type === 'direct') {
+            $target_id = (int)$this->get_input('conversation_id');
+        }
+        if ($target_id <= 0 && $chat_type === 'group') {
+            $target_id = (int)$this->get_input('group_id');
+        }
+        if ($target_id <= 0 && $chat_type === 'direct') {
+            $other_id = (int)$this->get_input('other_user_id');
+            if ($other_id > 0) {
+                $u1 = min($my_id, $other_id);
+                $u2 = max($my_id, $other_id);
+                $conv = $this->db->where('user1_id', $u1)->where('user2_id', $u2)->get('conversations')->row_array();
+                if ($conv) {
+                    $target_id = (int)$conv['id'];
+                }
+            }
+        }
+
+        if ($target_id <= 0) {
+            $this->response(true, 'Chat is already empty.', ['cleared_before_id' => 0], 200);
+        }
+
+        if ($chat_type === 'direct') {
+            $max_row = $this->db->select_max('id')->where('conversation_id', $target_id)->get('messages')->row_array();
+        } else {
+            $max_row = $this->db->select_max('id')->where('group_id', $target_id)->get('messages')->row_array();
+        }
+        $max_id = (int)($max_row['id'] ?? 0);
+
+        $existing = $this->db->where('user_id', $my_id)->where('chat_type', $chat_type)->where('target_id', $target_id)->get('cleared_chats')->row_array();
+        if ($existing) {
+            $this->db->where('id', (int)$existing['id'])->update('cleared_chats', [
+                'cleared_before_id' => max($max_id, (int)$existing['cleared_before_id']),
+                'updated_at'        => date('Y-m-d H:i:s'),
+            ]);
+        } else {
+            $this->db->insert('cleared_chats', [
+                'user_id'           => $my_id,
+                'chat_type'         => $chat_type,
+                'target_id'         => $target_id,
+                'cleared_before_id' => $max_id,
+                'updated_at'        => date('Y-m-d H:i:s'),
+            ]);
+        }
+
+        $this->response(true, 'Chat cleared.', [
+            'chat_type'         => $chat_type,
+            'target_id'         => $target_id,
+            'cleared_before_id' => $max_id,
+        ], 200);
+    }
+
+    /**
+     * POST api/typing
+     * Updates ephemeral typing status for a 1-to-1 partner or group.
+     */
+    public function typing()
+    {
+        $this->ensure_schema();
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+
+        $chat_type = trim((string)$this->get_input('chat_type', 'direct'));
+        if (!in_array($chat_type, ['direct', 'group'], true)) {
+            $chat_type = 'direct';
+        }
+        $target_id = (int)$this->get_input('target_id');
+        if ($target_id <= 0) {
+            $target_id = ($chat_type === 'group')
+                ? (int)$this->get_input('group_id')
+                : (int)$this->get_input('other_user_id');
+        }
+        $is_typing = filter_var($this->get_input('is_typing', true), FILTER_VALIDATE_BOOLEAN);
+
+        if ($target_id <= 0) {
+            $this->response(false, 'target_id is required.', null, 422);
+        }
+
+        if (!$is_typing) {
+            $this->db->where('user_id', $my_id)->where('chat_type', $chat_type)->where('target_id', $target_id)->delete('typing_status');
+        } else {
+            $now = date('Y-m-d H:i:s');
+            $existing = $this->db->where('user_id', $my_id)->where('chat_type', $chat_type)->where('target_id', $target_id)->get('typing_status')->row_array();
+            if ($existing) {
+                $this->db->where('id', (int)$existing['id'])->update('typing_status', ['updated_at' => $now]);
+            } else {
+                $this->db->insert('typing_status', [
+                    'user_id'    => $my_id,
+                    'chat_type'  => $chat_type,
+                    'target_id'  => $target_id,
+                    'updated_at' => $now,
+                ]);
+            }
+        }
+
+        $this->response(true, 'Typing status updated', ['is_typing' => $is_typing], 200);
+    }
+
+    /**
+     * POST api/delete_group
+     * Permanently deletes a group (creator or active group admin only).
+     */
+    public function delete_group()
+    {
+        $this->ensure_schema();
+        $current_user = $this->authenticate();
+        $my_id        = (int)$current_user['id'];
+        $group_id     = (int)$this->get_input('group_id');
+
+        if ($group_id <= 0) {
+            $this->response(false, 'group_id is required.', null, 422);
+        }
+
+        $group = $this->db->where('id', $group_id)->get('groups')->row_array();
+        if (!$group) {
+            $this->response(false, 'Group not found.', null, 404);
+        }
+
+        $membership = $this->db->where('group_id', $group_id)
+            ->where('user_id', $my_id)
+            ->where('status', 'active')
+            ->get('group_members')
+            ->row_array();
+
+        $is_creator = ((int)$group['created_by'] === $my_id);
+        $is_admin   = ($membership && $membership['role'] === 'admin');
+        if (!$is_creator && !$is_admin) {
+            $this->response(false, 'Only a group admin or creator can delete this group.', null, 403);
+        }
+
+        $this->db->trans_start();
+        if ($this->db->table_exists('group_calls')) {
+            $this->db->where('group_id', $group_id)->where('status', 'active')->update('group_calls', [
+                'status'   => 'ended',
+                'ended_at' => date('Y-m-d H:i:s'),
+            ]);
+        }
+        $this->db->where('group_id', $group_id)->delete('messages');
+        $this->db->where('group_id', $group_id)->delete('group_members');
+        foreach (['archived_chats', 'chat_mutes', 'cleared_chats', 'typing_status'] as $tbl) {
+            if ($this->db->table_exists($tbl)) {
+                $this->db->where('chat_type', 'group')->where('target_id', $group_id)->delete($tbl);
+            }
+        }
+        $this->db->where('id', $group_id)->delete('groups');
+        $this->db->trans_complete();
+
+        if ($this->db->trans_status() === FALSE) {
+            $this->response(false, 'Failed to delete group.', null, 500);
+        }
+
+        $this->response(true, 'Group deleted permanently.', ['group_id' => $group_id], 200);
     }
 }

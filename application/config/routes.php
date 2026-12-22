@@ -79,6 +79,12 @@ $route['api/send_media']           = 'api/send_media';
 $route['api/edit_message']         = 'api/edit_message';
 $route['api/delete_message']       = 'api/delete_message';
 $route['api/mark_read']            = 'api/mark_read';
+$route['api/archive_chat']         = 'api/archive_chat';
+$route['api/block_user']           = 'api/block_user';
+$route['api/unfriend']             = 'api/unfriend';
+$route['api/mute_chat']            = 'api/mute_chat';
+$route['api/clear_chat']           = 'api/clear_chat';
+$route['api/typing']               = 'api/typing';
 $route['api/heartbeat']            = 'api/heartbeat';
 $route['api/user_status']          = 'api/user_status';
 
@@ -94,6 +100,7 @@ $route['api/approve_group_member'] = 'api/approve_group_member';
 $route['api/update_member_role']   = 'api/update_member_role';
 $route['api/remove_group_member']  = 'api/remove_group_member';
 $route['api/update_group']         = 'api/update_group';
+$route['api/delete_group']         = 'api/delete_group';
 $route['api/mark_group_read']      = 'api/mark_group_read';
 
 // 1-to-1 WebRTC Calling Routes
